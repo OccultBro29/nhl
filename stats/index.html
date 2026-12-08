@@ -131,10 +131,6 @@
 
   <div class="filter-bar">
     <div class="filter-group">
-      <span class="filter-label">Season</span>
-      <select class="filter-select" id="season-select"></select>
-    </div>
-    <div class="filter-group">
       <span class="filter-label">Team</span>
       <div class="ms-wrap" id="team-ms">
         <div class="ms-trigger" id="team-trigger" tabindex="0" onclick="toggleTeamDropdown()" onkeydown="if(event.key==='Enter'||event.key===' ')toggleTeamDropdown()">
@@ -195,155 +191,204 @@
 <div class="player-tooltip" id="player-tooltip"></div>
 
 <script>
-// ── Config ──────────────────────────────────────────────────────
-const NHL_STATS   = 'https://api.nhle.com/stats/rest/en';
-const NHL_WEB     = 'https://api-web.nhle.com/v1';
-const LOGO        = a => `https://assets.nhle.com/logos/nhl/svg/${a}_light.svg`;
-const HEADSHOT    = (s, a, id) => `https://assets.nhle.com/mugs/nhl/${s}/${a}/${id}.png`;
-const HEADSHOT_FB = 'https://assets.nhle.com/mugs/nhl/default-skater.png';
-const PAGE_SIZE   = 50;
+// ── Config (same ESPN endpoints, fetched directly — no proxy — as nhl-lineups.html) ──
+const ESPN_NHL      = 'https://site.api.espn.com/apis/site/v2/sports/hockey/nhl';
+const ESPN_CV3      = 'https://site.api.espn.com/apis/common/v3/sports/hockey/nhl/athletes';
+const ESPN_CORE_NHL = 'https://sports.core.api.espn.com/v2/sports/hockey/leagues/nhl';
+const ESPN_HS       = id => `https://a.espncdn.com/i/headshots/nhl/players/full/${id}.png`;
+const PAGE_SIZE = 50, STAT_LIMIT = 8;
 const SPIN_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>`;
-const TEAMS = [['ANA','Anaheim Ducks'],['BOS','Boston Bruins'],['BUF','Buffalo Sabres'],['CGY','Calgary Flames'],['CAR','Carolina Hurricanes'],['CHI','Chicago Blackhawks'],['COL','Colorado Avalanche'],['CBJ','Columbus Blue Jackets'],['DAL','Dallas Stars'],['DET','Detroit Red Wings'],['EDM','Edmonton Oilers'],['FLA','Florida Panthers'],['LAK','Los Angeles Kings'],['MIN','Minnesota Wild'],['MTL','Montréal Canadiens'],['NSH','Nashville Predators'],['NJD','New Jersey Devils'],['NYI','New York Islanders'],['NYR','New York Rangers'],['OTT','Ottawa Senators'],['PHI','Philadelphia Flyers'],['PIT','Pittsburgh Penguins'],['SJS','San Jose Sharks'],['SEA','Seattle Kraken'],['STL','St. Louis Blues'],['TBL','Tampa Bay Lightning'],['TOR','Toronto Maple Leafs'],['UTA','Utah Mammoth'],['VAN','Vancouver Canucks'],['VGK','Vegas Golden Knights'],['WSH','Washington Capitals'],['WPG','Winnipeg Jets']];
-const POS_MAP = { ALL:null, F:['C','L','R'], D:['D'], C:['C'], L:['L'], R:['R'] };
-const ROLLING_DAYS  = { last7:7, last15:15, last30:30 };
+const ABBREV_FIXES = { SJ:'SJS' }, ABBREV_ESPN_MAP = { SJS:'SJ' };
+const fixAbbrev = a => ABBREV_FIXES[a] || a, espnAbbrev = a => ABBREV_ESPN_MAP[a] || a;
+const POS_MAP = { ALL:null, F:['C','LW','RW','L','R','W','F'], D:['D'], C:['C'], L:['LW','L'], R:['RW','R'] };
+const ROLLING_DAYS = { last7:7, last15:15, last30:30 };
 const ROLLING_LABEL = { last7:'Last 7 Games', last15:'Last 15 Games', last30:'Last 30 Games' };
 
-const curStart = (() => { const n = new Date(); return n.getMonth() >= 9 ? n.getFullYear() : n.getFullYear() - 1; })();
-const sid = y => `${y}${y + 1}`;
+const _now = new Date(), curStart = (_now.getMonth() + 1) >= 10 ? _now.getFullYear() : _now.getFullYear() - 1;
+const seasonYear = curStart + 1, seasonLabel = `${curStart}-${String(seasonYear).slice(2)}`;
 
 const DOM = {};
 function initDOM() {
-  ['tbody','table-footer','more-btn','row-count','status-text','page-sub','load-btn','thead-row','player-tooltip','season-select','team-trigger','team-trigger-label','team-panel','team-list','team-search','pos-select','stat-type-select']
-    .forEach(id => DOM[id] = document.getElementById(id));
+  const m = { tbody:'tbody', footer:'table-footer', moreBtn:'more-btn', rowCount:'row-count', status:'status-text', pageSub:'page-sub', loadBtn:'load-btn', theadRow:'thead-row', tooltip:'player-tooltip', teamTrigger:'team-trigger', teamLabel:'team-trigger-label', teamPanel:'team-panel', teamList:'team-list', teamSearch:'team-search', posSel:'pos-select', statType:'stat-type-select' };
+  Object.entries(m).forEach(([k, id]) => DOM[k] = document.getElementById(id));
+  DOM.loadBtn.innerHTML = `${SPIN_SVG} Load Stats`;
 }
 
-// ── CORS proxy fallback ─────────────────────────────────────────
-let workingProxy = null;
-async function fetchWithFallback(url) {
-  const attempts = [
-    async () => { const r = await fetch(url); if (!r.ok) throw new Error(r.status); return r.json(); },
-    async () => { const r = await fetch(`https://api.allorigins.win/get?url=${encodeURIComponent(url)}`); const j = await r.json(); if (!j.contents) throw new Error('allorigins empty'); return JSON.parse(j.contents); },
-    async () => { const r = await fetch(`https://corsproxy.io/?${encodeURIComponent(url)}`); return r.json(); },
-    async () => { const r = await fetch(`https://thingproxy.freeboard.io/fetch/${url}`); return r.json(); },
-  ];
-  if (workingProxy !== null) { try { const d = await attempts[workingProxy](); if (d) return d; } catch { workingProxy = null; } }
-  for (let i = 0; i < attempts.length; i++) {
-    try { const d = await attempts[i](); if (d) { workingProxy = i; return d; } }
-    catch (e) { console.warn(`Proxy ${i} failed:`, e.message); }
+async function apiFetch(url) { const r = await fetch(url); if (!r.ok) throw new Error(`HTTP ${r.status}`); return r.json(); }
+const playerName = p => p.fullName || p.displayName || `${p.firstName || ''} ${p.lastName || ''}`.trim();
+function playerLink(p) { const l = (p.links || []).find(l => (l.rel || []).includes('playercard')); return l?.href || `https://www.espn.com/nhl/player/_/id/${p.id}`; }
+
+// ── Rosters (same logic as nhl-lineups.html) ────────────────────
+const rosterCache = {}, playerStatsCache = {}, glCache = {};
+async function fetchRoster(teamId) {
+  const cached = rosterCache[teamId];
+  if (cached && !cached.failed) return cached;
+  try {
+    const d = await apiFetch(`${ESPN_NHL}/teams/${espnAbbrev(teamId)}/roster`);
+    const arr = d.athletes || d.roster || [];
+    let forwards = [], defensemen = [], goalies = [];
+    const gp = g => g.items || g.athletes || [];
+    const hasGroups = arr.length > 0 && ('items' in arr[0] || 'athletes' in arr[0]);
+    if (hasGroups) {
+      const ps = g => (typeof g.position === 'string' ? g.position : (g.position?.displayName || g.position?.name || '')).toLowerCase();
+      forwards   = arr.filter(g => !ps(g).includes('defens') && !ps(g).includes('goal')).flatMap(gp);
+      defensemen = gp(arr.find(g => ps(g).includes('defens')) || {});
+      goalies    = gp(arr.find(g => ps(g).includes('goal')) || {});
+    } else {
+      arr.forEach(p => {
+        if (!p?.id) return;
+        const ab = (p.position?.abbreviation || '').toUpperCase(), nm = (p.position?.name || p.position?.displayName || '').toLowerCase();
+        if (ab === 'G' || nm.includes('goal')) goalies.push(p); else if (ab === 'D' || nm.includes('defens')) defensemen.push(p); else forwards.push(p);
+      });
+    }
+    [...forwards, ...defensemen].forEach(p => { if (!playerStatsCache[p.id]) playerStatsCache[p.id] = { dob: p.dateOfBirth?.substring(0, 10) || null }; });
+    rosterCache[teamId] = (forwards.length || defensemen.length) ? { forwards, defensemen, goalies } : { failed:true, forwards:[], defensemen:[], goalies:[] };
+  } catch (e) {
+    console.error('[roster ' + teamId + '] fetch failed:', e.message);
+    rosterCache[teamId] = { failed:true, forwards:[], defensemen:[], goalies:[] };
   }
-  throw new Error('All fetch methods failed. Try running via a local server (python3 -m http.server 8080).');
+  return rosterCache[teamId];
 }
 
-// ── Jersey numbers — one roster call per team ───────────────────
-const numCache = {}, rosterDone = new Set();
-async function loadJerseyNumbers() {
-  const key = DOM.statType.value === 'career' ? 'current' : DOM.seasonSel.value;
-  const teams = [...new Set(allRows.filter(r => r.jerseyNum === undefined).flatMap(r => r.teamAll))]
-    .filter(t => !rosterDone.has(`${key}-${t}`));
-  await Promise.allSettled(teams.map(async t => {
-    try {
-      const d = await fetchWithFallback(`${NHL_WEB}/roster/${t}/${key}`);
-      [...(d.forwards||[]), ...(d.defensemen||[]), ...(d.goalies||[])].forEach(p => { numCache[p.id] = p.sweaterNumber ?? '—'; });
-      rosterDone.add(`${key}-${t}`);
-    } catch (e) { console.warn('Roster failed:', t, e.message); }
-  }));
-  allRows.forEach(r => { if (r.jerseyNum === undefined) r.jerseyNum = numCache[r.playerId] ?? '—'; });
+// ── Player stats — ESPN common/v3 (career) + sports.core (season), as in nhl-lineups.html ──
+async function fetchPlayerStats(playerId) {
+  const cached = playerStatsCache[playerId];
+  if (cached && !cached.failed && cached.sGP !== undefined) return cached;
+  const dob = cached?.dob || null;
+  try {
+    const [cv3, core] = await Promise.allSettled([
+      apiFetch(`${ESPN_CV3}/${playerId}/stats`),
+      apiFetch(`${ESPN_CORE_NHL}/seasons/${seasonYear}/types/2/athletes/${playerId}/statistics/0`),
+    ]);
+    let cGP = null, cG = null, cA = null, cPTS = null, cSOG = null, sGP = null, sG = null, sA = null, sPTS = null, sSOG = null;
+    if (cv3.status === 'fulfilled') {
+      for (const cat of (cv3.value?.categories || [])) (cat.names || []).forEach((nm, i) => {
+        const tot = cat.totals?.[i], sea = cat.seasonTotals?.[i];
+        if (nm === 'games' || nm === 'gamesPlayed') { if (tot != null) cGP = tot; if (sea != null) sGP = sea; }
+        if (nm === 'goals')   { if (tot != null) cG = tot;   if (sea != null) sG = sea; }
+        if (nm === 'assists') { if (tot != null) cA = tot;   if (sea != null) sA = sea; }
+        if (nm === 'points')  { if (tot != null) cPTS = tot; if (sea != null) sPTS = sea; }
+        if (/^(shots|s|shotsongoal|shotstotal|sog)$/i.test(nm)) { if (tot != null) cSOG = tot; if (sea != null) sSOG = sea; }
+      });
+    }
+    if (core.status === 'fulfilled') for (const cat of (core.value?.splits?.categories || [])) for (const s of (cat.stats || [])) {
+      const v = s.displayValue;
+      switch (s.name?.toLowerCase()) {
+        case 'goals':   if (sG == null || +sG === 0) sG = v; break;
+        case 'assists': if (sA == null || +sA === 0) sA = v; break;
+        case 'points':  if (sPTS == null || +sPTS === 0) sPTS = v; break;
+        case 'games': case 'gamesplayed': case 'gp': if (sGP == null || +sGP === 0) sGP = v; break;
+        case 'shots': case 'shotsongoal': case 'sog': case 'shotstotal': case 'shotsontarget': if (sSOG == null || +sSOG === 0) sSOG = v; break;
+      }
+    }
+    return (playerStatsCache[playerId] = { dob, sGP:sGP ?? 0, cGP, sG:sG ?? 0, cG, sA:sA ?? 0, cA, sPTS:sPTS ?? 0, cPTS, sSOG:sSOG ?? 0, cSOG });
+  } catch (e) {
+    playerStatsCache[playerId] = { failed:true, dob };
+    return null;
+  }
 }
 
-// ── Player tooltips ─────────────────────────────────────────────
-const bioCache = {};
-const rollPPG = (log, n) => { const w = log.slice(0, n); return w.length ? (w.reduce((s, g) => s + (g.points || 0), 0) / w.length).toFixed(2) : '—'; };
-const per = (a, b, d) => b > 0 ? (a / b).toFixed(d) : '—';
-
-async function fetchPlayerBio(id) {
-  if (bioCache[id] !== undefined) return bioCache[id];
-  const [land, logR] = await Promise.allSettled([
-    fetchWithFallback(`${NHL_WEB}/player/${id}/landing`),
-    fetchWithFallback(`${NHL_WEB}/player/${id}/game-log/${DOM.seasonSel.value}/2`),
-  ]);
-  if (land.status !== 'fulfilled' && logR.status !== 'fulfilled') return (bioCache[id] = null);
-  const L = land.status === 'fulfilled' ? land.value : {};
-  const c = L.careerTotals?.regularSeason || {};
-  const log = (logR.status === 'fulfilled' ? logR.value.gameLog || [] : []).slice().sort((a, b) => b.gameDate.localeCompare(a.gameDate));
-  const sum = k => log.reduce((s, g) => s + (g[k] || 0), 0);
-  return (bioCache[id] = {
-    dob: L.birthDate || null, sGP: log.length || '—', cGP: c.gamesPlayed ?? '—',
-    lastPts: log.slice(0, 3).map(g => g.points ?? 0), lastSOG: log.slice(0, 5).map(g => g.shots ?? 0),
-    sSpG: per(sum('shots'), log.length, 1), cSpG: c.shots ? per(c.shots, c.gamesPlayed, 1) : '—',
-    sPPG: per(sum('points'), log.length, 2), cPPG: c.points != null ? per(c.points, c.gamesPlayed, 2) : '—',
-    l7: rollPPG(log, 7), l15: rollPPG(log, 15), l30: rollPPG(log, 30),
-  });
+// ── Game log — ESPN common/v3 gamelog (same parsing as nhl-lineups.html) ──
+async function fetchGameLog(playerId) {
+  const cached = glCache[playerId];
+  if (cached && !cached.failed) return cached;
+  try {
+    const d = await apiFetch(`${ESPN_CV3}/${playerId}/gamelog`);
+    const labels = d.labels || d.names || [], names = d.names || d.labels || [];
+    const gi = labels.findIndex(l => l === 'G' || /^goals?$/i.test(l));
+    const ai = labels.findIndex(l => l === 'A' || /^assists?$/i.test(l));
+    const isSh = l => /^(S|SOG|shots?|shots?Total|shots?OnGoals?)$/i.test(l);
+    let si = labels.findIndex(isSh); if (si < 0) si = names.findIndex(isSh);
+    const toArray = v => {
+      if (Array.isArray(v)) return v;
+      if (!v || typeof v !== 'object') return [];
+      return Object.entries(v).sort(([a], [b]) => +b - +a).map(([id, val]) =>
+        Array.isArray(val) ? { eventId:id, stats:val } : (val && typeof val === 'object') ? (val.eventId ? val : { eventId:id, ...val }) : { eventId:id, stats:[] });
+    };
+    let events = [];
+    const types = d.seasonTypes || [];
+    const reg = types.find(t => { const n = t.type || t.displayName || t.name || ''; return /regular/i.test(n) && n.includes(String(curStart)); })
+             || types.find(t => /regular/i.test(t.type || t.displayName || t.name || ''));
+    if (reg) {
+      const seen = new Map();
+      for (const cat of (reg.categories || [])) for (const e of toArray(cat?.events)) { const id = e.eventId || e.id; if (id && !seen.has(id)) seen.set(id, e); }
+      events = seen.size ? [...seen.values()] : toArray(reg.events);
+      events.sort((a, b) => +(b.eventId || 0) - +(a.eventId || 0));
+    }
+    const st = e => Array.isArray(e) ? e : (e.stats || e.values || e.statistics || []);
+    const games = events.map(e => {
+      const s = st(e), g = gi >= 0 ? +s[gi] || 0 : 0, a = ai >= 0 ? +s[ai] || 0 : 0;
+      return { g, a, pts: g + a, sog: si >= 0 ? +s[si] || 0 : 0 };
+    });
+    return (glCache[playerId] = { games });
+  } catch (e) {
+    glCache[playerId] = { failed:true };
+    return null;
+  }
 }
 
+// ── Tooltips (same content as nhl-lineups.html) ─────────────────
+const fetchBio = id => Promise.all([fetchPlayerStats(id), fetchGameLog(id)]);
 const frac = (n, d) => `<span class="tooltip-frac"><span class="tn">${n}</span><span class="td">${d}</span></span>`;
 const boxes = a => a.length ? `<span class="tooltip-hits">${a.map(h => `<span class="tooltip-hit">${h}</span>`).join('')}</span>` : '';
-const sep = t => `<span style="opacity:0.4;font-size:10px;">${t}</span>`;
+const sepT = t => `<span style="opacity:0.4;font-size:10px;">${t}</span>`;
+const sumK = (a, k) => a.reduce((s, g) => s + g[k], 0);
+const per = (a, b, d) => b > 0 ? (a / b).toFixed(d) : '—';
+const glGames = id => (glCache[id] && !glCache[id].failed) ? glCache[id].games : [];
+const roll = (gm, n) => { const w = gm.slice(0, n); return w.length ? per(sumK(w, 'pts'), w.length, 2) : '—'; };
 function formatDOB(s) { if (!s) return '—'; const [y, m, d] = s.split('-'); return `${m}/${d}/${y}`; }
-
 function placeTooltip(el, html) {
-  const t = DOM.tooltip;
-  t.innerHTML = html;
+  const t = DOM.tooltip; t.innerHTML = html;
   const r = el.getBoundingClientRect();
-  t.style.left = r.left + 'px'; t.style.top = '-9999px';
-  t.classList.add('visible');
+  t.style.left = r.left + 'px'; t.style.top = '-9999px'; t.classList.add('visible');
   t.style.top = (r.top - t.getBoundingClientRect().height - 4) + 'px';
 }
-function showTooltip(el, id) {            // name hover: DOB | GP season/career | last 3 games PTS
-  const b = bioCache[id];
-  placeTooltip(el, `<span class="tooltip-dob">${formatDOB(b?.dob)}</span>${frac(b?.sGP ?? '—', b?.cGP ?? '—')}${boxes(b?.lastPts || [])}`);
+function showTooltip(el, id) {
+  const s = playerStatsCache[id];
+  placeTooltip(el, `<span class="tooltip-dob">${formatDOB(s?.dob)}</span>${frac(s?.sGP ?? '—', s?.cGP ?? '—')}${boxes(glGames(id).slice(0, 3).map(g => g.pts))}`);
 }
-function showShotsTooltip(el, id) {       // G hover: shots/GP season/career | last 5 games SOG
-  const b = bioCache[id]; if (!b) return;
-  placeTooltip(el, `${frac(b.sSpG, b.cSpG)}${sep('S/GP')}${boxes(b.lastSOG)}`);
+function showShotsTooltip(el, id) {
+  const s = playerStatsCache[id] || {}, gm = glGames(id);
+  const sGP = gm.length || +s.sGP || 0, sSh = gm.length ? sumK(gm, 'sog') : +s.sSOG || 0;
+  const cSpG = (+s.cGP > 0 && +s.cSOG > 0) ? per(+s.cSOG, +s.cGP, 1) : '—', sSpG = per(sSh, sGP, 1);
+  if (sSpG === '—') return;
+  placeTooltip(el, `${cSpG !== '—' ? frac(sSpG, cSpG) : frac(sSpG, 'S/GP')}${cSpG !== '—' ? sepT('S/GP') : ''}${boxes(gm.slice(0, 5).map(g => g.sog))}`);
 }
-function showPpgTooltip(el, id) {         // P/GP hover: season/career PPG | L7 / L15 / L30
-  const b = bioCache[id]; if (!b) return;
-  placeTooltip(el, `${frac(b.sPPG, b.cPPG)}${sep('|')}<span>${b.l7}</span>${sep('/')}<span>${b.l15}</span>${sep('/')}<span>${b.l30}</span>`);
+function showPpgTooltip(el, id) {
+  const s = playerStatsCache[id] || {}, gm = glGames(id);
+  const sP = per(+s.sPTS, +s.sGP, 2), cP = s.cGP != null ? per(+s.cPTS, +s.cGP, 2) : '—';
+  placeTooltip(el, `${frac(sP, cP)}${sepT('|')}<span>${roll(gm, 7)}</span>${sepT('/')}<span>${roll(gm, 15)}</span>${sepT('/')}<span>${roll(gm, 30)}</span>`);
 }
 function hideTooltip() { DOM.tooltip.classList.remove('visible'); }
 const TIPS = { goals:'showShotsTooltip', pointsPerGame:'showPpgTooltip' };
 
 // ── Columns ─────────────────────────────────────────────────────
 const COLS = [
-  { key:'rank',          label:'RK',     title:'Rank',                sortable:false, cls:'col-rank' },
-  { key:'player',        label:'PLAYER', title:'Player',              sortable:false },
-  { key:'jerseyNum',     label:'#',      title:'Jersey Number',       sortable:false, cls:'col-num' },
-  { key:'team',          label:'TEAM',   title:'Team',                sortable:false },
-  { key:'gamesPlayed',   label:'GP',     title:'Games Played',        sortable:true },
-  { key:'goals',         label:'G',      title:'Goals',               sortable:true },
-  { key:'assists',       label:'A',      title:'Assists',             sortable:true },
-  { key:'points',        label:'PTS',    title:'Points',              sortable:true },
-  { key:'plusMinus',     label:'+/-',    title:'Plus/Minus',          sortable:true },
-  { key:'penaltyMinutes',label:'PIM',    title:'Penalty Minutes',     sortable:true },
-  { key:'ppGoals',       label:'PP',     title:'Power Play Goals',    sortable:true },
-  { key:'shots',         label:'SOG',    title:'Shots on Goal',       sortable:true },
-  { key:'shootingPct',   label:'S%',     title:'Shooting Percentage', sortable:true },
-  { key:'pointsPerGame', label:'P/GP',   title:'Points Per Game',     sortable:true },
+  { key:'rank', label:'RK', title:'Rank', sortable:false, cls:'col-rank' },
+  { key:'player', label:'PLAYER', title:'Player', sortable:false },
+  { key:'jerseyNum', label:'#', title:'Jersey Number', sortable:false, cls:'col-num' },
+  { key:'team', label:'TEAM', title:'Team', sortable:false },
+  { key:'gamesPlayed', label:'GP', title:'Games Played', sortable:true },
+  { key:'goals', label:'G', title:'Goals', sortable:true },
+  { key:'assists', label:'A', title:'Assists', sortable:true },
+  { key:'points', label:'PTS', title:'Points', sortable:true },
+  { key:'shots', label:'SOG', title:'Shots on Goal', sortable:true },
+  { key:'shootingPct', label:'S%', title:'Shooting Percentage', sortable:true },
+  { key:'pointsPerGame', label:'P/GP', title:'Points Per Game', sortable:true },
 ];
 function fmt(k, v) {
-  if (v === null || v === undefined || v === '') return '—';
-  if (k === 'plusMinus') return v > 0 ? '+' + v : v;
+  if (v === null || v === undefined || v === '' || Number.isNaN(v)) return '—';
   if (k === 'shootingPct') return (v * 100).toFixed(1);
   if (k === 'pointsPerGame') return (+v).toFixed(2);
   return v;
 }
 
 // ── State ───────────────────────────────────────────────────────
-let allRows = [], sortedCache = [], sortKey = 'points', sortAsc = false, displayedN = PAGE_SIZE;
-
-function buildSeasonSelect() {
-  const frag = document.createDocumentFragment();
-  for (let y = curStart; y >= 1917; y--) {
-    if (y === 2004) continue; // lockout — no season
-    const o = document.createElement('option');
-    o.value = sid(y); o.textContent = `${y}-${String(y + 1).slice(2)}`;
-    frag.appendChild(o);
-  }
-  DOM.seasonSel.appendChild(frag);
-}
+let allRows = [], sortedCache = [], sortKey = 'points', sortAsc = false, displayedN = PAGE_SIZE, loadGen = 0, renderT = null;
+const logos = {};
 
 // ── Team multi-select ───────────────────────────────────────────
-let allTeams = TEAMS.map(([id, name]) => ({ id, name })), selectedTeams = new Set();
+let allTeams = [], selectedTeams = new Set();
 function updateTeamTriggerLabel() {
   const n = selectedTeams.size;
   DOM.teamLabel.textContent = n === 0 ? 'All Teams' : n === 1 ? allTeams.find(t => selectedTeams.has(t.id))?.name || '1 Team' : `${n} Teams`;
@@ -371,6 +416,16 @@ function toggleTeamDropdown() {
 document.addEventListener('click', e => {
   if (!document.getElementById('team-ms').contains(e.target)) { DOM.teamPanel.classList.remove('open'); DOM.teamTrigger.classList.remove('open'); }
 });
+async function loadTeams() {
+  try {
+    const d = await apiFetch(`${ESPN_NHL}/teams`);
+    allTeams = (d.sports?.[0]?.leagues?.[0]?.teams || []).map(x => x.team)
+      .map(t => ({ id: fixAbbrev(t.abbreviation), name: t.displayName, logo: t.logos?.[0]?.href || '' }))
+      .sort((a, b) => a.name.localeCompare(b.name));
+    allTeams.forEach(t => logos[t.id] = t.logo);
+    buildTeamListItems(allTeams);
+  } catch (e) { console.warn('Could not load team list:', e.message); }
+}
 
 // ── Header / sort ───────────────────────────────────────────────
 function buildHeader() {
@@ -385,7 +440,7 @@ function sortBy(key) {
 }
 function getSortVal(row, key) {
   const v = row[key];
-  if (v === undefined || v === null || v === '—' || v === '') return -Infinity;
+  if (v === undefined || v === null || v === '—' || v === '' || Number.isNaN(v)) return -Infinity;
   const n = parseFloat(v); return isNaN(n) ? v : n;
 }
 function getSorted() {
@@ -398,30 +453,22 @@ function getSorted() {
 
 // ── Render ──────────────────────────────────────────────────────
 function renderTable() {
-  const sorted = getSorted(), slice = sorted.slice(0, displayedN);
-  const sortedColIdx = COLS.findIndex(c => c.key === sortKey);
-  const season = DOM.seasonSel.value;
-
+  const sorted = getSorted(), slice = sorted.slice(0, displayedN), sortedColIdx = COLS.findIndex(c => c.key === sortKey);
   DOM.tbody.innerHTML = slice.map((row, i) => `<tr>${COLS.map((c, ci) => {
     const sc = ci === sortedColIdx ? ' col-sorted' : '';
     switch (c.key) {
       case 'rank': return `<td class="col-rank${sc}">${i + 1}</td>`;
       case 'player': return `<td${sc ? ` class="${sc.trim()}"` : ''}><div class="player-cell">
-          <img class="player-photo" src="${HEADSHOT(season, row.teamAbbr, row.playerId)}" onerror="this.onerror=null;this.src='${HEADSHOT_FB}'" alt="${row.playerName}">
+          <img class="player-photo" src="${row.photo}" onerror="this.onerror=null;this.style.visibility='hidden'" alt="${row.playerName}">
           <div class="player-info">
-            <a class="player-name" href="https://www.nhl.com/player/${row.playerId}" target="_blank"
-              onmouseenter="fetchPlayerBio(${row.playerId}).then(()=>showTooltip(this,${row.playerId}))" onmouseleave="hideTooltip()">${row.playerName}</a>
+            <a class="player-name" href="${row.href}" target="_blank" onmouseenter="fetchBio(${row.playerId}).then(()=>showTooltip(this,${row.playerId}))" onmouseleave="hideTooltip()">${row.playerName}</a>
             ${row.position ? `<span class="player-pos-badge">${row.position}</span>` : ''}
           </div></div></td>`;
-      case 'jerseyNum': return `<td class="col-num${sc}">${row.jerseyNum !== undefined ? '#' + row.jerseyNum : '<span class="skeleton" style="width:24px;height:14px;"></span>'}</td>`;
-      case 'team': return `<td${sc ? ` class="${sc.trim()}"` : ''}><div class="team-cell" title="${row.teamAll.join(', ')}">
-          <img class="team-logo" src="${LOGO(row.teamAbbr)}" alt="${row.teamAbbr}" onerror="this.style.display='none'">
-          <span class="team-abbr">${row.teamAbbr || '—'}</span></div></td>`;
+      case 'jerseyNum': return `<td class="col-num${sc}">${row.jerseyNum === '—' ? '—' : '#' + row.jerseyNum}</td>`;
+      case 'team': return `<td${sc ? ` class="${sc.trim()}"` : ''}><div class="team-cell"><img class="team-logo" src="${logos[row.teamAbbr] || ''}" alt="${row.teamAbbr}" onerror="this.style.display='none'"><span class="team-abbr">${row.teamAbbr}</span></div></td>`;
       default: {
         const d = fmt(c.key, row[c.key]);
-        const inner = TIPS[c.key]
-          ? `<a href="javascript:void(0)" style="color:inherit;text-decoration:none;cursor:default;" onmouseenter="fetchPlayerBio(${row.playerId}).then(()=>${TIPS[c.key]}(this,${row.playerId}))" onmouseleave="hideTooltip()">${d}</a>`
-          : d;
+        const inner = TIPS[c.key] ? `<a href="javascript:void(0)" style="color:inherit;text-decoration:none;cursor:default;" onmouseenter="fetchBio(${row.playerId}).then(()=>${TIPS[c.key]}(this,${row.playerId}))" onmouseleave="hideTooltip()">${d}</a>` : d;
         return `<td class="${c.key === sortKey ? 'stat-highlight' : 'stat-val'}${sc}">${inner}</td>`;
       }
     }
@@ -435,12 +482,12 @@ function renderTable() {
     DOM.footer.style.display = sorted.length ? '' : 'none';
     DOM.moreBtn.disabled = true; DOM.moreBtn.textContent = 'All players shown';
   }
-
   const col = COLS.find(c => c.key === sortKey), st = DOM.statType.value;
   const teamLabel = selectedTeams.size === 0 ? 'All Teams' : selectedTeams.size === 1 ? allTeams.find(t => selectedTeams.has(t.id))?.name || '1 Team' : `${selectedTeams.size} Teams`;
-  DOM.pageSub.textContent = `Sorted by ${col?.title || sortKey} — ${ROLLING_LABEL[st] ?? (st.charAt(0).toUpperCase() + st.slice(1))} — ${DOM.seasonSel.selectedOptions[0].textContent} — ${teamLabel}`;
+  DOM.pageSub.textContent = `Sorted by ${col?.title || sortKey} — ${ROLLING_LABEL[st] ?? (st.charAt(0).toUpperCase() + st.slice(1))} — ${seasonLabel} — ${teamLabel}`;
 }
-function showMore() { displayedN += PAGE_SIZE; renderTable(); loadJerseyNumbers().then(renderTable); }
+function showMore() { displayedN += PAGE_SIZE; renderTable(); }
+function scheduleRender() { if (renderT) return; renderT = setTimeout(() => { renderT = null; sortedCache = []; renderTable(); }, 400); }
 
 function renderSkeleton() {
   const blank = Array(COLS.length - 2).fill('<td><span class="skeleton" style="width:32px;height:12px;"></span></td>').join('');
@@ -449,91 +496,81 @@ function renderSkeleton() {
     <div style="display:flex;flex-direction:column;gap:4px;"><span class="skeleton" style="width:${110 + (i * 7) % 50}px;height:13px;"></span><span class="skeleton" style="width:30px;height:10px;"></span></div></div></td>${blank}</tr>`).join('');
 }
 
-// ── Rolling windows: find the date N league game-days back ──────
-const schedCache = {};
-async function getWindow(n, y) {
-  if (!schedCache[y]) {
-    const today = new Date(), cap = new Date(y + 1, 3, 20), end = today < cap ? today : cap;
-    const f = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
-    const endStr = f(end), set = new Set();
-    const res = await Promise.allSettled(Array.from({ length: 10 }, (_, k) => {
-      const d = new Date(end); d.setDate(d.getDate() - 7 * k);
-      return fetchWithFallback(`${NHL_WEB}/schedule/${f(d)}`);
-    }));
-    res.forEach(r => { if (r.status === 'fulfilled') (r.value.gameWeek || []).forEach(w => { if (w.date <= endStr && (w.games || []).some(g => g.gameType === 2)) set.add(w.date); }); });
-    schedCache[y] = { end: endStr, dates: [...set].sort().reverse() };
+// ── Load stats ──────────────────────────────────────────────────
+function setStats(row, gp, g, a, pts, sog) {
+  Object.assign(row, { gamesPlayed:gp, goals:g, assists:a, points:pts, shots:sog,
+    shootingPct: sog > 0 ? g / sog : null, pointsPerGame: gp > 0 ? pts / gp : null });
+}
+async function fillRow(row, st) {
+  if (ROLLING_DAYS[st]) {
+    const gl = await fetchGameLog(row.playerId); if (!gl) return;
+    const w = gl.games.slice(0, ROLLING_DAYS[st]);
+    setStats(row, w.length, sumK(w, 'g'), sumK(w, 'a'), sumK(w, 'pts'), sumK(w, 'sog'));
+  } else {
+    const s = await fetchPlayerStats(row.playerId); if (!s) return;
+    const p = st === 'career' ? 'c' : 's';
+    if (s[p + 'GP'] == null) return;
+    const sog = s[p + 'SOG'];
+    setStats(row, +s[p + 'GP'], +s[p + 'G'], +s[p + 'A'], +s[p + 'PTS'], sog == null ? null : +sog);
   }
-  const c = schedCache[y];
-  return { end: c.end, start: c.dates[n - 1] ?? c.dates[c.dates.length - 1] ?? null };
 }
 
-// ── Load stats from NHL API ─────────────────────────────────────
 async function loadStats() {
-  const season = DOM.seasonSel.value, statType = DOM.statType.value, pos = POS_MAP[DOM.posSel.value];
-  const startYear = parseInt(season.slice(0, 4), 10);
-
-  DOM.loadBtn.classList.add('loading');
-  DOM.loadBtn.innerHTML = `${SPIN_SVG} Loading…`;
-  DOM.status.className = 'status-text'; DOM.status.textContent = 'Fetching stats…';
+  const gen = ++loadGen, st = DOM.statType.value, pos = POS_MAP[DOM.posSel.value];
+  const teams = selectedTeams.size ? allTeams.filter(t => selectedTeams.has(t.id)) : allTeams;
+  DOM.loadBtn.classList.add('loading'); DOM.loadBtn.innerHTML = `${SPIN_SVG} Loading…`;
+  DOM.status.className = 'status-text'; DOM.status.textContent = 'Fetching rosters…';
   DOM.rowCount.textContent = ''; DOM.footer.style.display = 'none';
   allRows = []; sortedCache = []; displayedN = PAGE_SIZE; sortKey = 'points'; sortAsc = false;
   buildHeader(); renderSkeleton();
 
   try {
-    let isAgg = 'false', isGame = 'false', expr = `gameTypeId=2 and seasonId<=${season} and seasonId>=${season}`;
-    const nDays = ROLLING_DAYS[statType];
-    if (nDays) {
-      const w = await getWindow(nDays, startYear);
-      if (w.start) { isAgg = 'true'; isGame = 'true'; expr += ` and gameDate>="${w.start}" and gameDate<="${w.end}"`; }
-    } else if (statType === 'career') {
-      isAgg = 'true'; expr = `gameTypeId=2 and seasonId<=${sid(curStart)} and seasonId>=19171918`;
-    }
-    const url = `${NHL_STATS}/skater/summary?isAggregate=${isAgg}&isGame=${isGame}&start=0&limit=-1&cayenneExp=${encodeURIComponent(expr)}`;
-    const data = await fetchWithFallback(url);
-
-    allRows = (data.data || []).map(s => {
-      const teamAll = (s.teamAbbrevs || '').split(',').map(t => t.trim()).filter(Boolean);
-      return {
-        playerId: s.playerId, playerName: s.skaterFullName || '—', position: s.positionCode || '',
-        teamAll, teamAbbr: teamAll[teamAll.length - 1] || '', jerseyNum: undefined,
-        gamesPlayed: s.gamesPlayed, goals: s.goals, assists: s.assists, points: s.points,
-        plusMinus: s.plusMinus, penaltyMinutes: s.penaltyMinutes, ppGoals: s.ppGoals,
-        shots: s.shots, shootingPct: s.shootingPct, pointsPerGame: s.pointsPerGame,
-      };
-    }).filter(r => (!pos || pos.includes(r.position)) && (!selectedTeams.size || r.teamAll.some(t => selectedTeams.has(t))));
-
+    if (!teams.length) throw new Error('Team list unavailable — check your connection and reload.');
+    const rosters = await Promise.all(teams.map(t => fetchRoster(t.id)));
+    if (gen !== loadGen) return;
+    teams.forEach((t, i) => [...rosters[i].forwards, ...rosters[i].defensemen].forEach(p => {
+      const ab = (p.position?.abbreviation || '').toUpperCase();
+      if (pos && !pos.includes(ab)) return;
+      allRows.push({ playerId:p.id, playerName:playerName(p), position:ab, teamAbbr:t.id, jerseyNum:p.jersey ?? '—',
+        photo:p.headshot?.href || ESPN_HS(p.id), href:playerLink(p) });
+    }));
     if (!allRows.length) {
-      DOM.tbody.innerHTML = `<tr><td colspan="${COLS.length}"><div class="empty-state"><h3>No data found</h3><p>Try adjusting the season, team or position filters.</p></div></td></tr>`;
-      DOM.status.textContent = 'No stats returned for these filters.';
+      DOM.tbody.innerHTML = `<tr><td colspan="${COLS.length}"><div class="empty-state"><h3>No data found</h3><p>Try adjusting the team or position filters.</p></div></td></tr>`;
+      DOM.status.textContent = 'No players returned for these filters.';
     } else {
-      DOM.status.textContent = `Loaded ${allRows.length} players. Fetching jersey numbers…`;
       renderTable();
-      await loadJerseyNumbers();
-      renderTable();
+      const queue = [...allRows], total = allRows.length; let active = 0, done = 0;
+      await new Promise(resolve => {
+        const drain = () => {
+          if (gen !== loadGen) return resolve();
+          while (active < STAT_LIMIT && queue.length) {
+            const row = queue.shift(); active++;
+            fillRow(row, st).finally(() => {
+              active--; done++;
+              DOM.status.textContent = `Loading player stats… ${done} of ${total}`;
+              scheduleRender();
+              if (!queue.length && active === 0) resolve(); else drain();
+            });
+          }
+        };
+        drain();
+      });
+      if (gen !== loadGen) return;
+      sortedCache = []; renderTable();
       DOM.status.textContent = `Last updated: ${new Date().toLocaleTimeString()} — ${allRows.length} players`;
     }
   } catch (e) {
     console.error(e);
-    DOM.tbody.innerHTML = `<tr><td colspan="${COLS.length}"><div class="empty-state"><h3>Failed to load stats</h3>
-      <p style="margin-bottom:10px;">${e.message}</p>
-      <p style="font-size:12px;color:#6b7280;">If opening directly as a file, run a local server instead:<br><br><code>python3 -m http.server 8080</code><br><br>Then visit <strong>http://localhost:8080/nhl-points-stats.html</strong></p></div></td></tr>`;
+    DOM.tbody.innerHTML = `<tr><td colspan="${COLS.length}"><div class="empty-state"><h3>Failed to load stats</h3><p>${e.message}</p></div></td></tr>`;
     DOM.status.className = 'status-text error'; DOM.status.textContent = `Error: ${e.message}`;
   }
-  DOM.loadBtn.classList.remove('loading');
-  DOM.loadBtn.innerHTML = `${SPIN_SVG} Load Stats`;
+  if (gen === loadGen) { DOM.loadBtn.classList.remove('loading'); DOM.loadBtn.innerHTML = `${SPIN_SVG} Load Stats`; }
 }
 
 // ── Init ────────────────────────────────────────────────────────
 initDOM();
-// short aliases used above
-DOM.footer = DOM['table-footer']; DOM.moreBtn = DOM['more-btn']; DOM.rowCount = DOM['row-count'];
-DOM.status = DOM['status-text']; DOM.pageSub = DOM['page-sub']; DOM.loadBtn = DOM['load-btn'];
-DOM.theadRow = DOM['thead-row']; DOM.tooltip = DOM['player-tooltip']; DOM.seasonSel = DOM['season-select'];
-DOM.teamTrigger = DOM['team-trigger']; DOM.teamLabel = DOM['team-trigger-label']; DOM.teamPanel = DOM['team-panel'];
-DOM.teamList = DOM['team-list']; DOM.teamSearch = DOM['team-search']; DOM.posSel = DOM['pos-select']; DOM.statType = DOM['stat-type-select'];
-DOM.loadBtn.innerHTML = `${SPIN_SVG} Load Stats`;
-buildSeasonSelect();
 buildHeader();
+loadTeams();
 </script>
 </body>
 </html>
