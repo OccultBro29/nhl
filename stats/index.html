@@ -68,7 +68,7 @@
   thead th { padding:10px 12px; font-size:11px; font-weight:700; text-transform:uppercase; letter-spacing:0.5px; text-align:center; cursor:pointer; user-select:none; border-right:1px solid rgba(255,255,255,0.08); }
   thead th:last-child { border-right:none; }
   thead th:nth-child(1) { background:var(--navy); }
-  thead th:nth-child(2) { text-align:left; min-width:200px; background:var(--navy); }
+  thead th:nth-child(2) { text-align:left; min-width:120px; width:1%; background:var(--navy); }
   thead th:hover, thead th.sorted { background:#3b214a; }
   .sort-icon { display:inline-block; margin-left:4px; opacity:0.5; font-size:9px; }
   th.sorted .sort-icon { opacity:1; }
@@ -80,14 +80,15 @@
   tbody td { padding:9px 12px; text-align:center; color:var(--text); font-variant-numeric:tabular-nums; }
   tbody td:nth-child(2) { text-align:left; }
   .col-rank { font-size:12px; font-weight:700; color:var(--muted); width:46px; min-width:46px; }
-  .player-cell { display:flex; align-items:center; gap:10px; min-width:200px; }
+  .player-cell { display:flex; align-items:center; gap:10px; min-width:120px; }
   .player-photo { width:36px; height:36px; border-radius:50%; object-fit:cover; border:1.5px solid var(--border); background:#e5e7eb; flex-shrink:0; }
   .player-info { display:flex; flex-direction:column; min-width:0; }
   .player-name { font-weight:700; font-size:13px; color:var(--text); text-decoration:none; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
   .player-name:hover { color:var(--navy); text-decoration:underline; }
   .player-pos-badge { font-size:10px; font-weight:600; color:var(--muted); text-transform:uppercase; letter-spacing:0.3px; margin-top:1px; }
   .col-num { font-size:13px; font-weight:800; color:var(--navy); min-width:44px; letter-spacing:-0.5px; }
-  .team-cell { display:inline-flex; align-items:center; gap:6px; min-width:70px; justify-content:center; }
+  .team-cell { display:inline-flex; align-items:center; gap:6px; justify-content:center; }
+  thead th:nth-child(4) { width:1%; }
   .team-logo { width:22px; height:22px; object-fit:contain; flex-shrink:0; }
   .team-abbr { font-size:12px; font-weight:700; color:var(--text); }
   .stat-val { color:var(--text); }
