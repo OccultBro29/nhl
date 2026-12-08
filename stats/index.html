@@ -337,10 +337,10 @@ const per = (a, b, d) => b > 0 ? (a / b).toFixed(d) : '—';
 const glGames = id => (glCache[id] && !glCache[id].failed) ? glCache[id].games : [];
 const roll = (gm, n) => { const w = gm.slice(0, n); return w.length ? per(sumK(w, 'pts'), w.length, 2) : '—'; };
 function formatDOB(s) { if (!s) return '—'; const [y, m, d] = s.split('-'); return `${m}/${d}/${y}`; }
-function placeTooltip(el, html) {
+function placeTooltip(el, html, dx = 0) {
   const t = DOM.tooltip; t.innerHTML = html;
   const r = el.getBoundingClientRect();
-  t.style.left = r.left + 'px'; t.style.top = '-9999px'; t.classList.add('visible');
+  t.style.left = Math.max(4, r.left + dx) + 'px'; t.style.top = '-9999px'; t.classList.add('visible');
   t.style.top = (r.top - t.getBoundingClientRect().height - 4) + 'px';
 }
 function showTooltip(el, id) {
@@ -357,10 +357,10 @@ function showShotsTooltip(el, id) {
 function showPpgTooltip(el, id) {
   const s = playerStatsCache[id] || {}, gm = glGames(id);
   const sP = per(+s.sPTS, +s.sGP, 2), cP = s.cGP != null ? per(+s.cPTS, +s.cGP, 2) : '—';
-  placeTooltip(el, `${frac(sP, cP)}${sepT('|')}<span>${roll(gm, 7)}</span>${sepT('/')}<span>${roll(gm, 15)}</span>${sepT('/')}<span>${roll(gm, 30)}</span>`);
+  placeTooltip(el, `${frac(sP, cP)}${sepT('|')}<span>${roll(gm, 7)}</span>${sepT('/')}<span>${roll(gm, 15)}</span>${sepT('/')}<span>${roll(gm, 30)}</span>`, -40);
 }
 function hideTooltip() { DOM.tooltip.classList.remove('visible'); }
-const TIPS = { shots:'showShotsTooltip', points:'showPpgTooltip' };
+const TIPS = { shots:'showShotsTooltip', pointsPerGame:'showPpgTooltip' };
 
 // ── Columns ─────────────────────────────────────────────────────
 const COLS = [
