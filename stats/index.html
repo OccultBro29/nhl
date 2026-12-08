@@ -246,6 +246,14 @@
     .page { padding: 16px 10px 40px; }
     .page-title { font-size: 20px; }
   }
+
+  /* ── Rolling pts/shots tooltip ── */
+  .hit-avg-tooltip { display: none; position: fixed; background: #3b214a; color: white; border-radius: 7px; padding: 4px 8px; font-size: 11px; font-weight: 500; white-space: nowrap; z-index: 9999; pointer-events: none; box-shadow: 0 4px 14px rgba(0,0,0,0.25); align-items: center; gap: 8px; }
+  .hit-avg-tooltip.visible { display: flex; }
+  .hat-sep { opacity: 0.85; font-size: 13px; margin: 0 2px; font-weight: 300; }
+  .hat-recent { opacity: 0.85; color: white; }
+  .hat-window { font-size: 9px; font-weight: 700; opacity: 0.5; text-transform: uppercase; letter-spacing: 0.4px; display: block; margin-top: 1px; }
+  .hat-cell { display: inline-flex; flex-direction: column; align-items: center; margin: 0 5px; }
 </style>
 </head>
 <body>
@@ -342,19 +350,27 @@
 </div>
 
 <div class="player-tooltip" id="player-tooltip"></div>
-
+<div class="player-tooltip" id="player-tooltip"></div>
+<div class="hit-avg-tooltip" id="pts-rolling-tooltip"></div>
+<div class="hit-avg-tooltip" id="shots-avg-tooltip"></div>
 <script>
-// ── Config ──────────────────────────────────────────────────────
-const NHL_STATS   = 'https://api.nhle.com/stats/rest/en';
-const NHL_WEB     = 'https://api-web.nhle.com/v1';
-const LOGO_BASE   = 'https://assets.nhle.com/logos/nhl/svg';
-const HEADSHOT    = id => `https://assets.nhle.com/mugs/nhl/60x60/${id}.png`;
-const HEADSHOT_FB = id => `https://cms.nhl.bamgrid.com/images/headshots/current/60x60/${id}.jpg`;
-const PAGE_SIZE   = 50;
+// ── ESPN — open CORS, same approach as nhl-lineups.html ─────────────
+const ESPN_NHL      = 'https://site.api.espn.com/apis/site/v2/sports/hockey/nhl';
+const ESPN_CORE_NHL = 'https://sports.core.api.espn.com/v2/sports/hockey/leagues/nhl';
+const ESPN_HS       = id => `https://a.espncdn.com/i/headshots/nhl/players/full/${id}.png`;
+
+// Direct fetch — ESPN allows cross-origin without a proxy
+async function apiFetch(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  return r.json();
+}
+
+const PAGE_SIZE = 50;
 
 const SPIN_SVG = `<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12a9 9 0 0 1 9-9 9.75 9.75 0 0 1 6.74 2.74L21 8"/><path d="M21 3v5h-5"/><path d="M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16"/><path d="M8 16H3v5"/></svg>`;
 
-// ── Cached DOM references ────────────────────────────────────────
+// ── Cached DOM references ────────────────────────────────────────────
 const DOM = {};
 function initDOM() {
   DOM.tbody     = document.getElementById('tbody');
@@ -376,237 +392,296 @@ function initDOM() {
   DOM.statType  = document.getElementById('stat-type-select');
 }
 
-// ── CORS proxy fallback ─────────────────────────────────────────
-// Tries a chain of CORS proxies. Only accepts responses shaped like
-// { data: [...] } — the NHL stats REST envelope. Any other shape
-// (proxy error, NHL API error JSON) is rejected and the next proxy is tried.
-let workingProxy = null;
+// ── Player stats caches (copied from nhl-lineups.html) ───────────────
+let playerStatsCache = {};
+let ptsRollingCache  = {};
 
-function isValidNHLResponse(d) {
-  return d != null && Array.isArray(d.data);
-}
-
-async function fetchWithFallback(url) {
-  const tag = url.slice(url.lastIndexOf('/') + 1).slice(0, 40);
-
-  const attempts = [
-    // 0 ─ Local Python proxy (python3 nhl-proxy.py) — most reliable option
-    async () => {
-      const localUrl = url.replace('https://api.nhle.com', 'http://localhost:8082');
-      const r = await fetch(localUrl);
-      if (!r.ok) throw new Error('local proxy HTTP ' + r.status);
-      const d = await r.json();
-      if (!isValidNHLResponse(d)) throw new Error('local proxy: no .data — ' + JSON.stringify(d).slice(0,80));
-      return d;
-    },
-    // 1 ─ Direct (works when api.nhle.com sends CORS headers)
-    async () => {
-      const r = await fetch(url);
-      if (!r.ok) throw new Error('Direct HTTP ' + r.status);
-      const d = await r.json();
-      if (!isValidNHLResponse(d)) throw new Error('Direct: no .data — ' + JSON.stringify(d).slice(0,80));
-      return d;
-    },
-    // 1 ─ allorigins /raw — returns raw body directly, avoids JSON wrapper
-    async () => {
-      const r = await fetch('https://api.allorigins.win/raw?url=' + encodeURIComponent(url));
-      if (!r.ok) throw new Error('allorigins/raw HTTP ' + r.status);
-      const d = await r.json();
-      if (!isValidNHLResponse(d)) throw new Error('allorigins/raw: no .data — ' + JSON.stringify(d).slice(0,80));
-      return d;
-    },
-    // 2 ─ allorigins /get — JSON wrapper with status.http_code
-    async () => {
-      const r = await fetch('https://api.allorigins.win/get?url=' + encodeURIComponent(url));
-      if (!r.ok) throw new Error('allorigins/get HTTP ' + r.status);
-      const j = await r.json();
-      const code = j.status && j.status.http_code;
-      console.log('[' + tag + '] allorigins http_code=' + code, (j.contents||'').slice(0,60));
-      if (code >= 400) throw new Error('allorigins: NHL API returned ' + code + ' — ' + (j.contents||'').slice(0,80));
-      if (!j.contents) throw new Error('allorigins: empty contents');
-      const d = JSON.parse(j.contents);
-      if (!isValidNHLResponse(d)) throw new Error('allorigins: no .data — ' + JSON.stringify(d).slice(0,80));
-      return d;
-    },
-    // 3 ─ cors.lol — simple raw proxy, different IP range from allorigins
-    async () => {
-      const r = await fetch('https://api.cors.lol/?url=' + encodeURIComponent(url));
-      if (!r.ok) throw new Error('cors.lol HTTP ' + r.status);
-      const d = await r.json();
-      if (!isValidNHLResponse(d)) throw new Error('cors.lol: no .data — ' + JSON.stringify(d).slice(0,80));
-      return d;
-    },
-    // 4 ─ corsproxy.io
-    async () => {
-      const r = await fetch('https://corsproxy.io/?' + encodeURIComponent(url));
-      if (!r.ok) throw new Error('corsproxy HTTP ' + r.status);
-      const d = await r.json();
-      if (!isValidNHLResponse(d)) throw new Error('corsproxy: no .data — ' + JSON.stringify(d).slice(0,80));
-      return d;
-    },
-    // 5 ─ codetabs
-    async () => {
-      const r = await fetch('https://api.codetabs.com/v1/proxy?quest=' + encodeURIComponent(url));
-      if (!r.ok) throw new Error('codetabs HTTP ' + r.status);
-      const d = await r.json();
-      if (!isValidNHLResponse(d)) throw new Error('codetabs: no .data — ' + JSON.stringify(d).slice(0,80));
-      return d;
-    },
-  ];
-
-  if (workingProxy !== null) {
-    try { return await attempts[workingProxy](); }
-    catch(e) { console.warn('Cached proxy ' + workingProxy + ' failed:', e.message); workingProxy = null; }
-  }
-  for (let i = 0; i < attempts.length; i++) {
-    try { const d = await attempts[i](); workingProxy = i; return d; }
-    catch(e) { console.warn('Proxy ' + i + ' failed for ' + tag + ':', e.message); }
-  }
-  throw new Error('All proxies failed. Run: python3 nhl-proxy.py  (see F12 console for details)');
-}
-
-// ── Jersey numbers — batch via NHL bios endpoint ────────────────
-// Fetches bios for the selected season to retrieve sweater numbers.
-const numCache = {};
-
-async function loadJerseyNumbers() {
-  const season   = DOM.seasonSel.value;
-  const seasonId = `${parseInt(season) - 1}${season}`;
-
-  const unresolved = [...new Set(
-    allRows.filter(r => r.jerseyNum === undefined && r.playerId).map(r => r.playerId)
-  )];
-  if (!unresolved.length) return;
-
+// ── ESPN player stats — season + career ─────────────────────────────
+// Exact copy of fetchPlayerStats from nhl-lineups.html
+async function fetchPlayerStats(playerId) {
+  const cached = playerStatsCache[playerId];
+  if (cached && !cached.failed && cached.sGP !== undefined) return cached;
+  const prev              = playerStatsCache[playerId] || {};
+  const existingDob       = prev.dob       || null;
+  const existingIsGoalie  = prev.isGoalie  ?? null;
   try {
-    // Fetch bios in pages of 500 and cache sweater numbers
-    let start = 0;
-    const limit = 500;
-    while (true) {
-      const url = `${NHL_STATS}/skater/bios?limit=${limit}&start=${start}&sort=playerId` +
-                  `&cayenneExp=seasonId=${seasonId}%20gameTypeId=2`;
-      const d = await fetchWithFallback(url);
-      const batch = d.data || [];
-      batch.forEach(p => { numCache[p.playerId] = p.sweaterNumber ?? '—'; });
-      if (batch.length < limit) break;
-      start += limit;
-    }
-  } catch(e) {
-    console.warn('Jersey batch failed:', e.message);
-  }
-  // Apply cached values (including any fetched in prior calls)
-  allRows.forEach(r => {
-    if (r.jerseyNum === undefined && r.playerId) {
-      r.jerseyNum = numCache[r.playerId] ?? '—';
-    }
-  });
-}
-
-// ── Player tooltip ───────────────────────────────────────────────
-const playerBioCache = {};
-
-async function fetchPlayerBio(playerId) {
-  if (playerBioCache[playerId] !== undefined) return playerBioCache[playerId];
-  try {
-    const season   = DOM.seasonSel.value;
-    const seasonId = parseInt(`${parseInt(season) - 1}${season}`);
-    const [landingD, logD] = await Promise.all([
-      fetchWithFallback(`${NHL_WEB}/player/${playerId}/landing`),
-      fetchWithFallback(`${NHL_WEB}/player/${playerId}/game-log/${seasonId}/2`)
+    const now = new Date();
+    const y = now.getFullYear(), m = now.getMonth() + 1;
+    const seasonYear = (m >= 10 ? y : y - 1) + 1;
+    const [cv3Res, coreRes] = await Promise.allSettled([
+      apiFetch(`https://site.api.espn.com/apis/common/v3/sports/hockey/nhl/athletes/${playerId}/stats`),
+      apiFetch(`${ESPN_CORE_NHL}/seasons/${seasonYear}/types/2/athletes/${playerId}/statistics/0`),
     ]);
-
-    const career      = landingD.careerTotals?.regularSeason || {};
-    const seasonStats = (landingD.seasonTotals || [])
-      .find(s => s.season === seasonId && s.gameTypeId === 2) || {};
-
-    // game-log entries: most-recent last; reverse so index 0 = most recent
-    const gameSplits = [...(logD.gameLog || [])].reverse();
-    const lastPts    = gameSplits.slice(0, 3).map(g => (g.goals ?? 0) + (g.assists ?? 0));
-
-    playerBioCache[playerId] = {
-      dob:    landingD.birthDate || null,
-      sG:     seasonStats.gamesPlayed || 0,
-      cG:     career.gamesPlayed      || 0,
-      sGoals: seasonStats.goals       || 0,
-      cGoals: career.goals            || 0,
-      lastPts,
-      pts7:  calcRollingPts(gameSplits, 7),
-      pts15: calcRollingPts(gameSplits, 15),
-      pts30: calcRollingPts(gameSplits, 30),
+    let cGP = null, cG = null, cA = null, cPTS = null, cSOG = null;
+    let sGP = null, sG = null, sA = null, sPTS = null, sSOG = null;
+    let sW = null, sL = null, sOTL = null, sGAA = null, sSVP = null;
+    if (cv3Res.status === 'fulfilled') {
+      for (const cat of (cv3Res.value?.categories || [])) {
+        (cat.names || []).forEach((nm, i) => {
+          const tot = cat.totals?.[i];
+          const sea = cat.seasonTotals?.[i];
+          if (nm === 'games' || nm === 'gamesPlayed') { if (tot != null) cGP  = tot; if (sea != null) sGP  = sea; }
+          if (nm === 'goals')                         { if (tot != null) cG   = tot; if (sea != null) sG   = sea; }
+          if (nm === 'assists')                       { if (tot != null) cA   = tot; if (sea != null) sA   = sea; }
+          if (nm === 'points')                        { if (tot != null) cPTS = tot; if (sea != null) sPTS = sea; }
+          if (nm === 'shots' || nm === 'S' || nm === 'shotsOnGoal' || nm === 'shotsTotal' || /^(sog|shotsongoal|shotstot)/i.test(nm))
+                                                      { if (tot != null) cSOG = tot; if (sea != null) sSOG = sea; }
+        });
+      }
+    }
+    const parseCoreStats = cats => {
+      for (const cat of (cats || [])) {
+        for (const s of (cat.stats || [])) {
+          const v = s.displayValue;
+          switch (s.name?.toLowerCase()) {
+            case 'goals':                                   if (sG   == null || +sG   === 0) sG   = v; break;
+            case 'assists':                                 if (sA   == null || +sA   === 0) sA   = v; break;
+            case 'points':                                  if (sPTS == null || +sPTS === 0) sPTS = v; break;
+            case 'games': case 'gamesplayed': case 'gp':   if (sGP  == null || +sGP  === 0) sGP  = v; break;
+            case 'shots': case 'shotsongoal': case 'sog': case 'shotstotal':
+              if (sSOG == null || +sSOG === 0) sSOG = v; break;
+            case 'wins':   case 'w':   if (sW   == null || +sW   === 0) sW   = v; break;
+            case 'losses': case 'l':   if (sL   == null || +sL   === 0) sL   = v; break;
+            case 'overtimelosses': case 'otlosses': case 'otl': case 'ot':
+              if (sOTL == null || +sOTL === 0) sOTL = v; break;
+            case 'goalsagainstaverage': case 'gaa': sGAA = parseFloat(v).toFixed(2); break;
+            case 'savepctg': case 'savepercentage': case 'sv%': case 'svp':
+              sSVP = parseFloat(v).toFixed(3).replace('0.', '.'); break;
+          }
+        }
+      }
     };
-    return playerBioCache[playerId];
+    if (coreRes.status === 'fulfilled') parseCoreStats(coreRes.value?.splits?.categories);
+    const result = {
+      dob: existingDob, isGoalie: existingIsGoalie,
+      sGP: sGP ?? 0,  cGP:  cGP  ?? null,
+      sG:  sG  ?? 0,  cG:   cG   ?? null,
+      sA:  sA  ?? 0,  cA:   cA   ?? null,
+      sPTS: sPTS ?? 0, cPTS: cPTS ?? null,
+      sSOG: sSOG ?? 0, cSOG: cSOG ?? null,
+      sW, sL, sOTL, sGAA, sSVP,
+    };
+    playerStatsCache[playerId] = result;
+    return result;
   } catch(e) {
-    playerBioCache[playerId] = null;
+    playerStatsCache[playerId] = { failed: true, dob: existingDob, isGoalie: existingIsGoalie };
     return null;
   }
 }
 
-function formatDOB(dateStr) {
-  if (!dateStr) return '';
-  const [y, m, d] = dateStr.split('-');
+// ── ESPN gamelog — rolling pts/shots ────────────────────────────────
+// Exact copy of fetchPtsRolling from nhl-lineups.html
+async function fetchPtsRolling(playerId) {
+  const cached = ptsRollingCache[playerId];
+  if (cached && !cached.failed) return cached;
+  try {
+    const now0 = new Date();
+    const seasonStartYear0 = (now0.getMonth() + 1) >= 10 ? now0.getFullYear() : now0.getFullYear() - 1;
+    const glBase = `https://site.api.espn.com/apis/common/v3/sports/hockey/nhl/athletes/${playerId}/gamelog`;
+    const prevSeasons = [seasonStartYear0 - 1, seasonStartYear0 - 2, seasonStartYear0 - 3];
+    const [currResult, ...prevResults] = await Promise.allSettled([
+      apiFetch(glBase),
+      ...prevSeasons.map(yr => apiFetch(`${glBase}?season=${yr}`)),
+    ]);
+    if (currResult.status !== 'fulfilled') throw new Error('gamelog fetch failed');
+    const d = currResult.value;
+    const prevData = prevResults.filter(r => r.status === 'fulfilled').map(r => r.value);
+    const labels = d.labels || d.names || [];
+    const names  = d.names  || d.labels || [];
+    const goalsIdx   = labels.findIndex(l => l === 'G'  || /^goals?$/i.test(l));
+    const assistsIdx = labels.findIndex(l => l === 'A'  || /^assists?$/i.test(l));
+    const isShotsLabel = l => /^(S|SOG|shots?|shots?Total|shots?OnGoals?)$/i.test(l);
+    const shotsIdx = (() => {
+      const i = labels.findIndex(isShotsLabel);
+      if (i >= 0) return i;
+      return names.findIndex(isShotsLabel);
+    })();
+    const toArray = v => {
+      if (Array.isArray(v)) return v;
+      if (!v || typeof v !== 'object') return [];
+      return Object.entries(v)
+        .sort(([a], [b]) => +b - +a)
+        .map(([id, val]) =>
+          Array.isArray(val) ? { eventId: id, stats: val }
+          : (val && typeof val === 'object') ? (val.eventId ? val : { eventId: id, ...val })
+          : { eventId: id, stats: [] }
+        );
+    };
+    const seasonStartYear = seasonStartYear0;
+    let games = [];
+    if (d.seasonTypes?.length) {
+      const reg = d.seasonTypes.find(t => {
+        const name = t.type || t.displayName || t.name || '';
+        return /regular/i.test(name) && name.includes(String(seasonStartYear));
+      }) || d.seasonTypes.find(t => /regular/i.test(t.type || t.displayName || t.name || ''));
+      if (!reg) {
+        ptsRollingCache[playerId] = { lastPts: [], lastShots: [], l7: 0, l15: 0, l30: 0, seasonShots: 0, seasonGP: 0 };
+        return ptsRollingCache[playerId];
+      }
+      if (reg?.categories?.length) {
+        const seen = new Map();
+        for (const cat of reg.categories) {
+          for (const e of toArray(cat?.events)) {
+            const id = e.eventId || e.id;
+            if (id && !seen.has(id)) seen.set(id, e);
+          }
+        }
+        if (seen.size > 0) games = [...seen.values()].sort((a, b) => +(b.eventId||0) - +(a.eventId||0));
+      }
+      if (!games.length) games = toArray(reg?.events);
+    }
+    const getStats  = e => Array.isArray(e) ? e : (e.stats || e.values || e.statistics || []);
+    const getPts    = e => {
+      const s = getStats(e);
+      if (Array.isArray(s))
+        return (goalsIdx   >= 0 ? +s[goalsIdx]   || 0 : 0) + (assistsIdx >= 0 ? +s[assistsIdx] || 0 : 0);
+      return (+s.goals || +s.G || 0) + (+s.assists || +s.A || 0);
+    };
+    const getShots  = e => {
+      const s = getStats(e);
+      if (Array.isArray(s)) return shotsIdx >= 0 ? +s[shotsIdx] || 0 : 0;
+      return +s.shots || +s.shotsOnGoal || +s.shotsTotal || +s.SOG || +s.S || 0;
+    };
+    const avg = n => {
+      const sl = games.slice(0, n);
+      return sl.length ? (sl.reduce((sum, e) => sum + getPts(e), 0) / sl.length).toFixed(2) : '—';
+    };
+    let careerShots = 0, careerPts = 0, careerGP = 0;
+    const sumRegularSeasons = src => {
+      for (const st of (src.seasonTypes || [])) {
+        const stName = st.type || st.displayName || st.name || '';
+        if (!/regular/i.test(stName)) continue;
+        const seen = new Map();
+        for (const cat of (st.categories || [])) {
+          for (const e of toArray(cat?.events)) {
+            const id = e.eventId || e.id;
+            if (id && !seen.has(id)) seen.set(id, e);
+          }
+        }
+        const bestEvts = seen.size > 0 ? [...seen.values()] : toArray(st?.events);
+        if (bestEvts.length > 0) {
+          careerShots += bestEvts.reduce((sum, e) => sum + getShots(e), 0);
+          careerPts   += bestEvts.reduce((sum, e) => sum + getPts(e),   0);
+          careerGP    += bestEvts.length;
+        }
+      }
+    };
+    sumRegularSeasons(d);
+    prevData.forEach(sumRegularSeasons);
+    ptsRollingCache[playerId] = {
+      lastPts:    games.slice(0, 3).map(getPts),
+      lastShots:  games.slice(0, 5).map(getShots),
+      l7: avg(7), l15: avg(15), l30: avg(30),
+      seasonShots: games.reduce((sum, e) => sum + getShots(e), 0),
+      seasonPts:   games.reduce((sum, e) => sum + getPts(e),   0),
+      seasonGP:    games.length,
+      careerShots, careerPts, careerGP,
+    };
+    return ptsRollingCache[playerId];
+  } catch(e) {
+    ptsRollingCache[playerId] = { failed: true };
+    return null;
+  }
+}
+
+// ── Tooltip functions (copied from nhl-lineups.html) ─────────────────
+function formatDOB(ds) {
+  if (!ds) return '';
+  const [y, m, d] = ds.split('-');
   return `${m}/${d}/${y}`;
 }
 
 function showTooltip(el, playerId) {
-  const bio     = playerBioCache[playerId];
-  const dobStr  = bio?.dob ? formatDOB(bio.dob) : '—';
-  const sG      = bio?.sG      ?? '—';
-  const cG      = bio?.cG      ?? '—';
-  const sGoals  = bio?.sGoals  ?? '—';
-  const cGoals  = bio?.cGoals  ?? '—';
-  const pts     = bio?.lastPts || [];
-  const ptsHtml = pts.length
-    ? `<span class="tooltip-hits">${pts.map(p => `<span class="tooltip-hit">${p}</span>`).join('')}</span>`
+  const tip    = DOM.tooltip;
+  const stats  = playerStatsCache[playerId];
+  const recent = ptsRollingCache[playerId];
+  const dobStr = stats?.dob ? formatDOB(stats.dob) : '—';
+  const sGP    = stats?.sGP ?? '—';
+  const cGP    = stats?.cGP ?? '—';
+  const ptsHtml = (recent && !recent.failed && recent.lastPts?.length)
+    ? `<span class="tooltip-hits">${recent.lastPts.map(p => `<span class="tooltip-hit">${p}</span>`).join('')}</span>`
     : '';
-
-  DOM.tooltip.innerHTML =
+  tip.innerHTML =
     `<span class="tooltip-dob">${dobStr}</span>` +
-    `<span class="tooltip-frac"><span class="tn">${sG}</span><span class="td">${cG}</span></span>` +
-    ptsHtml +
-    `<span class="tooltip-frac"><span class="tn">${sGoals}</span><span class="td">${cGoals}</span></span>`;
-
+    `<span class="tooltip-frac"><span class="tn">${sGP}</span><span class="td">${cGP}</span></span>` +
+    ptsHtml;
   const rect = el.getBoundingClientRect();
-  DOM.tooltip.style.left = rect.left + 'px';
-  DOM.tooltip.style.top  = '-9999px';
-  DOM.tooltip.classList.add('visible');
-  const tipH = DOM.tooltip.getBoundingClientRect().height;
-  DOM.tooltip.style.top = (rect.top - tipH - 4) + 'px';
+  tip.style.left = rect.left + 'px';
+  tip.style.top  = '-9999px';
+  tip.classList.add('visible');
+  const tipH = tip.getBoundingClientRect().height;
+  tip.style.top = (rect.top - tipH - 4) + 'px';
 }
 
 function hideTooltip() {
   DOM.tooltip.classList.remove('visible');
 }
 
-// ── Points-per-game rolling tooltip ─────────────────────────────
-function calcRollingPts(splits, n) {
-  const window = splits.slice(0, n);
-  if (!window.length) return '—';
-  const pts = window.reduce((s, g) => s + ((g.goals || 0) + (g.assists || 0)), 0);
-  return (pts / window.length).toFixed(2);
-}
-
-function positionTooltip(el) {
+function showPtsRolling(el, playerId) {
+  const tip    = document.getElementById('pts-rolling-tooltip');
+  const stats  = playerStatsCache[playerId];
+  const recent = ptsRollingCache[playerId];
+  if (!recent || recent.failed) return;
+  const sGP  = +(stats?.sGP  ?? 0);
+  const sPTS = +(stats?.sPTS ?? 0);
+  const cGP  = +(stats?.cGP  ?? 0);
+  const cPTS = +(stats?.cPTS ?? 0);
+  const sPPG = sGP > 0 ? (sPTS / sGP).toFixed(2) : '—';
+  const cPPG = cGP > 0 ? (cPTS / cGP).toFixed(2) : '—';
+  const fracHtml = sPPG === '—' ? '' :
+    cPPG !== '—'
+      ? `<span class="tooltip-frac"><span class="tn">${sPPG}</span><span class="td">${cPPG}</span></span><span class="hat-sep">PPG</span>`
+      : `<span class="tooltip-frac"><span class="tn">${sPPG}</span><span class="td">PPG</span></span>`;
+  tip.innerHTML = fracHtml +
+    `<span class="hat-recent">` +
+    `<span class="hat-cell">${recent.l7}<span class="hat-window">L7</span></span>` +
+    `<span class="hat-cell">${recent.l15}<span class="hat-window">L15</span></span>` +
+    `<span class="hat-cell">${recent.l30}<span class="hat-window">L30</span></span>` +
+    `</span>`;
+  tip.style.top = '-9999px'; tip.style.left = '-9999px';
+  tip.classList.add('visible');
   const rect = el.getBoundingClientRect();
-  DOM.tooltip.style.left = rect.left + 'px';
-  DOM.tooltip.style.top  = '-9999px';
-  DOM.tooltip.classList.add('visible');
-  const tipH = DOM.tooltip.getBoundingClientRect().height;
-  DOM.tooltip.style.top = (rect.top - tipH - 4) + 'px';
+  const tipRect = tip.getBoundingClientRect();
+  tip.style.left = Math.max(4, rect.left + rect.width / 2 - tipRect.width / 2 - 30) + 'px';
+  tip.style.top  = (rect.top - tipRect.height - 4) + 'px';
 }
 
-function showPtsTooltip(el, playerId) {
-  const bio = playerBioCache[playerId];
-  if (!bio) return;
-  DOM.tooltip.innerHTML =
-    `<span>${bio.pts7}</span>` +
-    `<span style="opacity:0.4;font-size:10px;">/</span>` +
-    `<span>${bio.pts15}</span>` +
-    `<span style="opacity:0.4;font-size:10px;">/</span>` +
-    `<span>${bio.pts30}</span>`;
-  positionTooltip(el);
+function hidePtsRolling() {
+  document.getElementById('pts-rolling-tooltip').classList.remove('visible');
 }
 
-// ── Column definitions ──────────────────────────────────────────
+function showShotsTooltip(el, playerId) {
+  const tip    = document.getElementById('shots-avg-tooltip');
+  const stats  = playerStatsCache[playerId];
+  const recent = ptsRollingCache[playerId];
+  if (!stats) return;
+  const sesShots = (recent && !recent.failed && recent.seasonGP > 0) ? recent.seasonShots : +stats.sSOG || 0;
+  const sesGP    = (recent && !recent.failed && recent.seasonGP > 0) ? recent.seasonGP    : +stats.sGP  || 0;
+  const cGP  = (recent?.careerGP  > 0) ? recent.careerGP    : (+stats.cGP  || 0);
+  const cSOG = (recent?.careerGP  > 0) ? recent.careerShots : (+stats.cSOG || 0);
+  const sSpG = sesGP > 0 ? (sesShots / sesGP).toFixed(1) : '—';
+  const cSpG = (cGP > 0 && cSOG > 0) ? (cSOG / cGP).toFixed(1) : '—';
+  const shotsHtml = (recent && !recent.failed && recent.lastShots?.length)
+    ? `<span class="tooltip-hits">${recent.lastShots.map(s => `<span class="tooltip-hit">${s}</span>`).join('')}</span>`
+    : '';
+  const fracHtml = sSpG === '—' ? '' :
+    cSpG !== '—'
+      ? `<span class="tooltip-frac"><span class="tn">${sSpG}</span><span class="td">${cSpG}</span></span><span class="hat-sep">S/GP</span>`
+      : `<span class="tooltip-frac"><span class="tn">${sSpG}</span><span class="td">S/GP</span></span>`;
+  tip.innerHTML = fracHtml + shotsHtml;
+  tip.style.top = '-9999px'; tip.style.left = '-9999px';
+  tip.classList.add('visible');
+  const rect = el.getBoundingClientRect();
+  const tipRect = tip.getBoundingClientRect();
+  tip.style.left = Math.max(4, rect.left + rect.width / 2 - tipRect.width / 2) + 'px';
+  tip.style.top  = (rect.top - tipRect.height - 4) + 'px';
+}
+
+function hideShotsTooltip() {
+  document.getElementById('shots-avg-tooltip').classList.remove('visible');
+}
+
+// ── Column definitions ───────────────────────────────────────────────
 const COLS = [
   { key: 'rank',             label: 'RK',     title: 'Rank',                   sortable: false, cls: 'col-rank' },
   { key: 'player',           label: 'PLAYER', title: 'Player',                 sortable: false, align: 'left'  },
@@ -624,19 +699,19 @@ const COLS = [
   { key: 'shootingPct',      label: 'S%',     title: 'Shooting Percentage',    sortable: true, isRate: true },
 ];
 
-// ── State ────────────────────────────────────────────────────────
+// ── State ────────────────────────────────────────────────────────────
 let allRows     = [];
-let sortedCache = [];   // cached sorted result; invalidated when sort changes
+let sortedCache = [];
 let sortKey     = 'points';
 let sortAsc     = false;
 let displayedN  = PAGE_SIZE;
 
-// ── Season selector ──────────────────────────────────────────────
+// ── Season selector ──────────────────────────────────────────────────
 function buildSeasonSelect() {
   const sel = DOM.seasonSel;
   const currentYear = new Date().getFullYear();
   const frag = document.createDocumentFragment();
-  for (let y = currentYear + 1; y >= 1918; y--) {  // NHL first season was 1917-18
+  for (let y = currentYear + 1; y >= 1918; y--) {
     const opt = document.createElement('option');
     opt.value = y;
     opt.textContent = y;
@@ -645,14 +720,14 @@ function buildSeasonSelect() {
   sel.appendChild(frag);
 }
 
-// ── Team multi-select ────────────────────────────────────────────
-let allTeams     = [];   // [{ id, name }]
+// ── Team multi-select ────────────────────────────────────────────────
+let allTeams      = [];
 let selectedTeams = new Set();
 
 function updateTeamTriggerLabel() {
   const n = selectedTeams.size;
   DOM.teamLabel.textContent = n === 0 ? 'All Teams'
-    : n === 1 ? allTeams.find(t => selectedTeams.has(t.id))?.name || '1 Team'
+    : n === 1 ? (allTeams.find(t => selectedTeams.has(t.id))?.name || '1 Team')
     : `${n} Teams`;
 }
 
@@ -698,7 +773,6 @@ function toggleTeamDropdown() {
   if (open) { DOM.teamSearch.value = ''; filterTeamList(''); DOM.teamSearch.focus(); }
 }
 
-// Close when clicking outside
 document.addEventListener('click', e => {
   if (!document.getElementById('team-ms').contains(e.target)) {
     DOM.teamPanel.classList.remove('open');
@@ -707,7 +781,6 @@ document.addEventListener('click', e => {
 });
 
 function loadTeams() {
-  // Hardcoded to avoid CORS issues — 32 active NHL franchises with their stats-API IDs
   allTeams = [
     { id: 24, name: 'Anaheim Ducks',          abbr: 'ANA' },
     { id:  6, name: 'Boston Bruins',           abbr: 'BOS' },
@@ -721,11 +794,11 @@ function loadTeams() {
     { id: 17, name: 'Detroit Red Wings',       abbr: 'DET' },
     { id: 22, name: 'Edmonton Oilers',         abbr: 'EDM' },
     { id: 13, name: 'Florida Panthers',        abbr: 'FLA' },
-    { id: 26, name: 'Los Angeles Kings',       abbr: 'LAK' },
+    { id: 26, name: 'Los Angeles Kings',       abbr: 'LA'  },
     { id: 30, name: 'Minnesota Wild',          abbr: 'MIN' },
     { id:  8, name: 'Montréal Canadiens',      abbr: 'MTL' },
     { id: 18, name: 'Nashville Predators',     abbr: 'NSH' },
-    { id:  1, name: 'New Jersey Devils',       abbr: 'NJD' },
+    { id:  1, name: 'New Jersey Devils',       abbr: 'NJ'  },
     { id:  2, name: 'New York Islanders',      abbr: 'NYI' },
     { id:  3, name: 'New York Rangers',        abbr: 'NYR' },
     { id:  9, name: 'Ottawa Senators',         abbr: 'OTT' },
@@ -734,7 +807,7 @@ function loadTeams() {
     { id: 28, name: 'San Jose Sharks',         abbr: 'SJS' },
     { id: 55, name: 'Seattle Kraken',          abbr: 'SEA' },
     { id: 19, name: 'St. Louis Blues',         abbr: 'STL' },
-    { id: 14, name: 'Tampa Bay Lightning',     abbr: 'TBL' },
+    { id: 14, name: 'Tampa Bay Lightning',     abbr: 'TB'  },
     { id: 10, name: 'Toronto Maple Leafs',     abbr: 'TOR' },
     { id: 53, name: 'Utah Hockey Club',        abbr: 'UTA' },
     { id: 23, name: 'Vancouver Canucks',       abbr: 'VAN' },
@@ -745,13 +818,13 @@ function loadTeams() {
   buildTeamListItems(allTeams);
 }
 
-// ── Build table header — only called when sort changes ──────────
+// ── Build table header ───────────────────────────────────────────────
 function buildHeader() {
   DOM.theadRow.innerHTML = COLS.map(c => {
-    const isSorted   = c.key === sortKey;
-    const arrow      = isSorted ? (sortAsc ? '▲' : '▼') : '▲';
-    const sortedCls  = isSorted ? ' sorted' : '';
-    const clickAttr  = c.sortable ? `onclick="sortBy('${c.key}')"` : '';
+    const isSorted  = c.key === sortKey;
+    const arrow     = isSorted ? (sortAsc ? '▲' : '▼') : '▲';
+    const sortedCls = isSorted ? ' sorted' : '';
+    const clickAttr = c.sortable ? `onclick="sortBy('${c.key}')"` : '';
     const cursorStyle = c.sortable ? '' : 'cursor:default;';
     return `<th class="col-${c.key}${sortedCls}" title="${c.title}" ${clickAttr} style="${cursorStyle}">
       ${c.label}${c.sortable ? `<span class="sort-icon">${arrow}</span>` : ''}
@@ -759,18 +832,11 @@ function buildHeader() {
   }).join('');
 }
 
-// ── Sort ─────────────────────────────────────────────────────────
+// ── Sort ─────────────────────────────────────────────────────────────
 function sortBy(key) {
-  if (sortKey === key) {
-    sortAsc = !sortAsc;
-  } else {
-    sortKey = key;
-    sortAsc = false;
-  }
-  sortedCache = [];   // invalidate cache
-  displayedN  = PAGE_SIZE;
-  buildHeader();
-  renderTable();
+  if (sortKey === key) { sortAsc = !sortAsc; } else { sortKey = key; sortAsc = false; }
+  sortedCache = []; displayedN = PAGE_SIZE;
+  buildHeader(); renderTable();
 }
 
 function getSortVal(row, key) {
@@ -783,8 +849,7 @@ function getSortVal(row, key) {
 function getSorted() {
   if (sortedCache.length) return sortedCache;
   sortedCache = [...allRows].sort((a, b) => {
-    const av = getSortVal(a, sortKey);
-    const bv = getSortVal(b, sortKey);
+    const av = getSortVal(a, sortKey), bv = getSortVal(b, sortKey);
     if (av < bv) return sortAsc ? -1 : 1;
     if (av > bv) return sortAsc ? 1 : -1;
     return 0;
@@ -792,7 +857,7 @@ function getSorted() {
   return sortedCache;
 }
 
-// ── Render ───────────────────────────────────────────────────────
+// ── Render ───────────────────────────────────────────────────────────
 function renderTable() {
   const sorted       = getSorted();
   const slice        = sorted.slice(0, displayedN);
@@ -809,40 +874,47 @@ function renderTable() {
           case 'player':
             return `<td${sc ? ` class="${sc.trim()}"` : ''}>
               <div class="player-cell">
-                <img class="player-photo" src="${HEADSHOT(row.playerId)}"
-                  onerror="this.src='${HEADSHOT_FB(row.playerId)}'" alt="${row.playerName}">
+                <img class="player-photo" src="${ESPN_HS(row.playerId)}"
+                  onerror="this.style.display='none'" alt="${row.playerName}">
                 <div class="player-info">
-                  <a class="player-name" href="https://www.nhl.com/player/${row.playerId}" target="_blank"
-                    onmouseenter="fetchPlayerBio(${row.playerId}).then(()=>showTooltip(this,${row.playerId}))"
+                  <a class="player-name" href="https://www.espn.com/nhl/player/_/id/${row.playerId}" target="_blank"
+                    onmouseenter="Promise.all([fetchPlayerStats(${row.playerId}),fetchPtsRolling(${row.playerId})]).then(()=>showTooltip(this,${row.playerId}))"
                     onmouseleave="hideTooltip()">${row.playerName}</a>
                   ${row.position ? `<span class="player-pos-badge">${row.position}</span>` : ''}
                 </div>
               </div>
             </td>`;
           case 'jerseyNum':
-            return `<td class="col-num${sc}">${row.jerseyNum !== undefined ? '#' + row.jerseyNum : '<span class="skeleton" style="width:24px;height:14px;"></span>'}</td>`;
+            return `<td class="col-num${sc}">#${row.jerseyNum || '—'}</td>`;
           case 'team':
             return `<td${sc ? ` class="${sc.trim()}"` : ''}>
               <div class="team-cell">
-                <img class="team-logo" src="${LOGO_BASE}/${row.teamAbbr}_light.svg"
-                  alt="${row.teamAbbr}" onerror="this.style.display='none'">
+                <img class="team-logo" src="${row.teamLogo}" alt="${row.teamAbbr}" onerror="this.style.display='none'">
                 <span class="team-abbr">${row.teamAbbr || '—'}</span>
               </div>
             </td>`;
-          case 'points': {
-            const val     = row[c.key];
+          case 'goals': {
+            const val = row[c.key];
             const display = (val === null || val === undefined || val === '') ? '—' : val;
-            const isHL    = c.key === sortKey;
+            const isHL = c.key === sortKey;
+            return `<td class="${isHL ? 'stat-highlight' : 'stat-val'}${sc}">
+              <a href="javascript:void(0)" style="color:inherit;text-decoration:none;cursor:default;"
+                onmouseenter="Promise.all([fetchPlayerStats(${row.playerId}),fetchPtsRolling(${row.playerId})]).then(()=>showShotsTooltip(this,${row.playerId}))"
+                onmouseleave="hideShotsTooltip()">${display}</a></td>`;
+          }
+          case 'points': {
+            const val = row[c.key];
+            const display = (val === null || val === undefined || val === '') ? '—' : val;
+            const isHL = c.key === sortKey;
             return `<td class="${isHL ? 'stat-highlight' : 'stat-val'}${sc} pct-val">
-              <a href="javascript:void(0)"
-                style="color:inherit;text-decoration:none;cursor:default;"
-                onmouseenter="fetchPlayerBio(${row.playerId}).then(()=>showPtsTooltip(this,${row.playerId}))"
-                onmouseleave="hideTooltip()">${display}</a></td>`;
+              <a href="javascript:void(0)" style="color:inherit;text-decoration:none;cursor:default;"
+                onmouseenter="Promise.all([fetchPlayerStats(${row.playerId}),fetchPtsRolling(${row.playerId})]).then(()=>{showPtsRolling(this,${row.playerId})})"
+                onmouseleave="hidePtsRolling()">${display}</a></td>`;
           }
           default: {
-            const val     = row[c.key];
+            const val = row[c.key];
             const display = (val === null || val === undefined || val === '') ? '—' : val;
-            const isHL    = c.key === sortKey;
+            const isHL = c.key === sortKey;
             return `<td class="${isHL ? 'stat-highlight' : 'stat-val'}${sc}${c.isRate ? ' pct-val' : ''}">${display}</td>`;
           }
         }
@@ -866,20 +938,20 @@ function renderTable() {
   const season    = DOM.seasonSel.value;
   const statType  = DOM.statType.value;
   const teamLabel = selectedTeams.size === 0 ? 'All Teams'
-    : selectedTeams.size === 1 ? allTeams.find(t => selectedTeams.has(t.id))?.name || '1 Team'
+    : selectedTeams.size === 1 ? (allTeams.find(t => selectedTeams.has(t.id))?.name || '1 Team')
     : `${selectedTeams.size} Teams`;
+  const ROLLING_LABEL = { last7: 'Last 7 Games', last15: 'Last 15 Games', last30: 'Last 30 Games' };
   const statLabel = ROLLING_LABEL[statType] ?? (statType.charAt(0).toUpperCase() + statType.slice(1));
   DOM.pageSub.textContent =
-    `Sorted by ${col?.title || sortKey} — ${statLabel} — ${season} — ${teamLabel}`;
+    `Sorted by ${col?.title || sortKey} \u2014 ${statLabel} \u2014 ${season} \u2014 ${teamLabel}`;
 }
 
 function showMore() {
   displayedN += PAGE_SIZE;
   renderTable();
-  loadJerseyNumbers().then(() => renderTable());
 }
 
-// ── Skeleton rows while loading ──────────────────────────────────
+// ── Skeleton rows ────────────────────────────────────────────────────
 function renderSkeleton() {
   const blankCols = Array(COLS.length - 2).fill('<td><span class="skeleton" style="width:32px;height:12px;"></span></td>').join('');
   DOM.tbody.innerHTML = Array.from({ length: 20 }, (_, i) => `
@@ -898,290 +970,136 @@ function renderSkeleton() {
     </tr>`).join('');
 }
 
-// ── Schedule cache for rolling game-day windows ─────────────────
-// Walks backwards through the NHL schedule API to collect the unique
-// game dates from the last ~65 days, then returns the calendar date
-// that was exactly N game-days ago. One fetch per season, cached.
-const scheduleCache = {};
-
-async function getStartDate(gameDaysBack, season) {
-  if (!scheduleCache[season]) {
-    const today    = new Date();
-    const lookback = new Date(today);
-    lookback.setDate(today.getDate() - 65); // 65 days covers 30+ game days
-    const fmt      = d => d.toISOString().split('T')[0];
-
-    let allDates  = [];
-    let fetchDate = fmt(today);
-
-    // Walk week-by-week back through the NHL schedule endpoint
-    for (let i = 0; i < 12; i++) {
-      const data = await fetchWithFallback(`${NHL_WEB}/schedule/${fetchDate}`);
-      const weekDates = (data.gameWeek || [])
-        .filter(d => d.numberOfGames > 0 && d.date >= fmt(lookback))
-        .map(d => d.date);
-      allDates = allDates.concat(weekDates);
-      const prev = data.previousStartDate;
-      if (!prev || prev < fmt(lookback)) break;
-      fetchDate = prev;
-    }
-
-    // Unique game dates, most-recent first
-    scheduleCache[season] = [...new Set(allDates)].sort((a, b) => b.localeCompare(a));
-  }
-  // Index 0 = most recent game day; gameDaysBack-1 = Nth game day ago
-  return scheduleCache[season][gameDaysBack - 1] ?? null;
-}
-
-const ROLLING_LABEL = { last7: 'Last 7 Games', last15: 'Last 15 Games', last30: 'Last 30 Games' };
-
-// ── Load stats from NHL API ──────────────────────────────────────
+// ── Load stats from ESPN ─────────────────────────────────────────────
 async function loadStats() {
-  const season   = DOM.seasonSel.value;
-  const seasonId = `${parseInt(season) - 1}${season}`;  // e.g. "2025" → "20242025"
-  const teamIds  = [...selectedTeams];
+  const season   = parseInt(DOM.seasonSel.value); // end year, e.g. 2027
   const pool     = DOM.poolSel.value;
   const statType = DOM.statType.value;
+  const teamIds  = [...selectedTeams];
 
   DOM.loadBtn.classList.add('loading');
-  DOM.loadBtn.innerHTML = `${SPIN_SVG} Loading…`;
+  DOM.loadBtn.innerHTML = `${SPIN_SVG} Loading\u2026`;
   DOM.status.className = 'status-text';
-  DOM.status.textContent = 'Fetching stats…';
+  DOM.status.textContent = 'Fetching from ESPN\u2026';
   DOM.rowCount.textContent = '';
   DOM.footer.style.display = 'none';
 
-  allRows     = [];
-  sortedCache = [];
-  displayedN  = PAGE_SIZE;
-  sortKey     = 'points';
-  sortAsc     = false;
-
-  buildHeader();
-  renderSkeleton();
+  allRows = []; sortedCache = []; displayedN = PAGE_SIZE;
+  sortKey = 'points'; sortAsc = false;
+  buildHeader(); renderSkeleton();
 
   try {
-    // ── Date range for rolling windows ────────────────────────
-    const rollingDays = { last7: 7, last15: 15, last30: 30 };
-    const nDays       = rollingDays[statType];
-    const isCareer    = statType === 'career';
-    let   startDate   = null;
+    // The /leaders endpoint is what ESPN's own stats pages use and is confirmed to
+    // work with CORS from any origin. /statistics/scoring does not exist for hockey.
+    // Using the "points" category gives us players sorted by points with full stat lines.
+    const url = `${ESPN_NHL}/leaders?limit=400&season=${season}&seasontype=2`;
+    console.log('[ESPN] Fetching:', url);
+    const data = await apiFetch(url);
+    console.log('[ESPN] Response keys:', Object.keys(data));
 
-    if (nDays) {
-      startDate = await getStartDate(nDays, season);
+    // /leaders returns { leaders: [ { name, abbreviation, leaders: [...] }, ... ] }
+    // Each entry in a category's leaders array has: rank, value, athlete, team, statistics
+    const categories = data.leaders || [];
+    const ptsCat = categories.find(c =>
+      c.name === 'points' || c.abbreviation === 'PTS' || /^points$/i.test(c.displayName)
+    ) || categories[0];
+
+    const entries = ptsCat?.leaders || [];
+    console.log('[ESPN] Points leaders count:', entries.length);
+
+    // Build a lookup for every other stat category by player id so we can fill
+    // in columns like PPG, SHG that may live in a different category.
+    const extraStats = {};  // playerId -> { statName: value }
+    for (const cat of categories) {
+      if (cat === ptsCat) continue;
+      for (const e of (cat.leaders || [])) {
+        const id = e.athlete?.id;
+        if (!id) continue;
+        if (!extraStats[id]) extraStats[id] = {};
+        extraStats[id][cat.name] = e.value;
+      }
     }
 
-    // ── Build NHL Stats REST URL ───────────────────────────────
-    // Key finding from testing:
-    //   • Multi-condition cayenneExp (space OR 'AND' between conditions) → 400
-    //   • Single condition  cayenneExp=seasonId=20252026            → 200 ✓
-    //   • gameTypeId filter cannot be added server-side; position/team filtered client-side
-    //
-    // For rolling windows we add a gameDate filter as the ONLY cayenneExp condition
-    // (separate from seasonId, using the season as a URL param instead when possible).
-    // If the date cayenneExp also fails, season totals are returned as fallback.
-
-    // NHL API caps at 100 rows per page and sorts ascending by points by default —
-    // direction=desc/DESC is silently ignored. Strategy:
-    //   1. Fetch page 0 to learn the total player count.
-    //   2. If total ≤ 400, fetch all pages from the start.
-    //   3. If total > 400, fetch the last 400 rows (highest points) by offsetting
-    //      into the tail of the ascending list.
-    // The client-side sort then puts the highest-point players at the top.
-    const TARGET = 400;
-
-    const buildPageUrl = (pageStart) => {
-      let cayenne;
-      if (isCareer)       cayenne = null;
-      else if (startDate) cayenne = "gameDate >= '" + startDate + "'";
-      else                cayenne = 'seasonId=' + seasonId;
-      let q = 'limit=100&start=' + pageStart + '&sort=points&direction=desc';
-      if (isCareer) q += '&aggregate=true';
-      if (cayenne)  q += '&cayenneExp=' + encodeURIComponent(cayenne);
-      return NHL_STATS + '/skater/summary?' + q;
+    // Helper: search a names/values pair for the first matching key
+    const getVal = (names, values, ...keys) => {
+      for (const k of keys) {
+        const i = names.findIndex(n => n.toLowerCase() === k.toLowerCase());
+        if (i >= 0 && values[i] != null && values[i] !== '') return values[i];
+      }
+      return '—';
     };
 
-    let splits = [];
-    DOM.status.textContent = 'Fetching players…';
-    try {
-      // First request reveals the full population size via response.total
-      const firstResp = await fetchWithFallback(buildPageUrl(0));
-      const total     = (firstResp && firstResp.total) || 0;
-      const firstPage = (firstResp && firstResp.data)  || [];
-      console.log('[NHL] Total players available:', total);
+    // ESPN team abbreviation fixes (leaders endpoint uses these)
+    const fixAbbr = s => ({ LAK:'LA', NJD:'NJ', TBL:'TB', SJ:'SJS' }[s] || s);
 
-      if (total <= TARGET) {
-        // Fewer than TARGET total — fetch every page from the start
-        splits = firstPage;
-        let s = 100;
-        while (s < total) {
-          const r    = await fetchWithFallback(buildPageUrl(s));
-          const page = (r && r.data) || [];
-          splits = splits.concat(page);
-          DOM.status.textContent = 'Loading… ' + splits.length + ' / ' + total + ' players';
-          if (page.length < 100) break;
-          s += 100;
-        }
-      } else {
-        // More than TARGET total — fetch only the last TARGET rows.
-        // Because the API sorts ascending, the tail = highest-scoring players.
-        const startAt = total - TARGET;
-        for (let s = startAt; s < total; s += 100) {
-          const r    = await fetchWithFallback(buildPageUrl(s));
-          const page = (r && r.data) || [];
-          splits = splits.concat(page);
-          DOM.status.textContent = 'Loading… ' + splits.length + ' players';
-          if (page.length < 100) break;
-        }
-      }
-      console.log('[NHL] Loaded', splits.length, 'players (total available:', total + ')');
-    } catch(restErr) {
-      console.warn('[NHL] REST failed:', restErr.message);
-    }
-    // ── Web-API fallback (api-web.nhle.com via allorigins) ─────
-    // Valid category names confirmed by HTTP 200: goals, assists, points, plusMinus
-    // Routed through allorigins so the browser CORS restriction is bypassed.
-    if (!splits.length && !isCareer && !startDate) {
-      DOM.status.textContent = 'Trying NHL.com API fallback…';
-      console.log('[NHL] Trying web API fallback…');
+    allRows = entries.map(entry => {
+      const a       = entry.athlete || {};
+      const t       = entry.team    || {};
+      const statObj = entry.statistics || {};
+      const names   = statObj.names  || [];
+      const values  = statObj.values || [];
+      const extra   = extraStats[a.id] || {};
 
-      const fetchWebCat = async (cat) => {
-        const target = NHL_WEB + '/skater-stats-leaders/' + seasonId + '/2?categories=' + cat + '&limit=999';
-        // Try allorigins/raw first, then /get, then direct
-        for (const proxyUrl of [
-          'https://api.allorigins.win/raw?url=' + encodeURIComponent(target),
-          'https://api.cors.lol/?url='           + encodeURIComponent(target),
-          'https://api.allorigins.win/get?url='  + encodeURIComponent(target),
-        ]) {
-          try {
-            const r = await fetch(proxyUrl);
-            if (!r.ok) continue;
-            const raw = await r.json();
-            // allorigins /get wraps in {contents:...}
-            const d = raw.contents ? JSON.parse(raw.contents) : raw;
-            if (d && d[cat]) return d;
-          } catch(e) {}
-        }
-        // Last resort: direct (works if user's browser allows the CORS)
-        try {
-          const r = await fetch(target);
-          if (r.ok) return r.json();
-        } catch(e) {}
-        return {};
+      const logo = t.logos?.[0]?.href || t.logo || '';
+      const abbr = fixAbbr(t.abbreviation || '');
+
+      const rawPct = getVal(names, values, 'shootingPercentage', 'shootingPct', 'shootPct');
+      const pct    = rawPct !== '—' ? parseFloat(rawPct).toFixed(1) : '—';
+
+      return {
+        playerId:         a.id,
+        playerName:       a.displayName || a.shortName || '—',
+        position:         a.position?.abbreviation || '',
+        teamAbbr:         abbr,
+        teamLogo:         logo,
+        jerseyNum:        a.jersey || '—',
+        gamesPlayed:      getVal(names, values, 'gamesPlayed', 'games', 'GP'),
+        goals:            getVal(names, values, 'goals', 'G'),
+        assists:          getVal(names, values, 'assists', 'A'),
+        points:           String(entry.value ?? getVal(names, values, 'points', 'PTS')),
+        plusMinus:        getVal(names, values, 'plusMinus', '+/-'),
+        penaltyMinutes:   getVal(names, values, 'penaltyMinutes', 'PIM'),
+        powerPlayGoals:   getVal(names, values, 'powerPlayGoals', 'PPG') !== '—'
+                            ? getVal(names, values, 'powerPlayGoals', 'PPG')
+                            : (extra.powerPlayGoals ?? '—'),
+        shorthandedGoals: getVal(names, values, 'shorthandedGoals', 'SHG') !== '—'
+                            ? getVal(names, values, 'shorthandedGoals', 'SHG')
+                            : (extra.shorthandedGoals ?? '—'),
+        shots:            getVal(names, values, 'shotsOnGoal', 'shots', 'SOG', 'S'),
+        shootingPct:      pct,
       };
+    }).filter(r => r.playerId);
 
-      const VALID_CATS = ['goals', 'assists', 'points', 'plusMinus'];
-      const catResults  = await Promise.all(VALID_CATS.map(fetchWebCat));
-      const playerMap   = {};
-
-      VALID_CATS.forEach((cat, ci) => {
-        ((catResults[ci] && catResults[ci][cat]) || []).forEach(p => {
-          const id = p.id; if (!id) return;
-          if (!playerMap[id]) {
-            playerMap[id] = {
-              playerId:  id,
-              playerName: [p.firstName && p.firstName.default, p.lastName && p.lastName.default].filter(Boolean).join(' ') || '—',
-              position:   p.positionCode || '',
-              teamAbbr:   (p.teamAbbrev && p.teamAbbrev.default) || '—',
-              jerseyNum:  p.sweaterNumber != null ? p.sweaterNumber : undefined,
-              gamesPlayed: '—', goals: '—', assists: '—', points: '—',
-              plusMinus: '—', penaltyMinutes: '—', powerPlayGoals: '—',
-              shorthandedGoals: '—', shots: '—', shootingPct: '—',
-            };
-          }
-          if (p.value != null) playerMap[id][cat] = p.value;
-        });
-      });
-
-      let webRows = Object.values(playerMap);
-      // Position / team filters applied client-side
-      if (pool === 'F') webRows = webRows.filter(r => 'LCR'.includes(r.position));
-      else if (pool === 'D') webRows = webRows.filter(r => r.position === 'D');
-      if (teamIds.length) {
-        const abbrs = new Set(allTeams.filter(t => teamIds.includes(t.id)).map(t => t.abbr));
-        webRows = webRows.filter(r => abbrs.has(r.teamAbbr));
-      }
-      console.log('[NHL] Web API fallback:', webRows.length, 'rows');
-
-      if (webRows.length) {
-        allRows = webRows; sortedCache = [];
-        buildHeader(); renderTable();
-        DOM.status.textContent = 'Loaded ' + allRows.length + ' players (G / A / PTS / +− via NHL.com — other stats unavailable from this source).';
-        DOM.loadBtn.classList.remove('loading');
-        DOM.loadBtn.innerHTML = SPIN_SVG + ' Load Stats';
-        return;
-      }
-    }
-
-    // ── No data from any source ────────────────────────────────
-    if (!splits.length) {
-      DOM.tbody.innerHTML = '<tr><td colspan="' + COLS.length + '"><div class="empty-state">' +
-        '<h3>No data found</h3>' +
-        '<p style="margin-bottom:10px;">Public proxy services are being blocked or rate-limited by the NHL API. ' +
-        'Run the included local proxy in a second terminal, then click Load Stats again:</p>' +
-        '<pre style="background:#f3f4f6;padding:10px 14px;border-radius:6px;font-size:13px;text-align:left;display:inline-block;margin-bottom:10px;">python3 nhl-proxy.py</pre>' +
-        '<p style="font-size:12px;color:#6b7280;">(The proxy only needs Python — no extra packages. Keep it running while using this page.)</p>' +
-        '</div></td></tr>';
-      DOM.status.textContent = 'No data. Check F12 console.';
+    if (!allRows.length) {
+      DOM.tbody.innerHTML = `<tr><td colspan="${COLS.length}"><div class="empty-state">
+        <h3>No data found</h3><p>Try a different season or stat type.</p>
+      </div></td></tr>`;
+      DOM.status.textContent = 'No stats returned for this season.';
       DOM.loadBtn.classList.remove('loading');
-      DOM.loadBtn.innerHTML = SPIN_SVG + ' Load Stats';
+      DOM.loadBtn.innerHTML = `${SPIN_SVG} Load Stats`;
       return;
     }
 
-    // ── Apply position + team filters client-side ──────────────
-    // The NHL Cayenne parser only handles single-condition expressions, so we
-    // cannot filter server-side. Do it here instead.
-    if (pool === 'F') splits = splits.filter(s => 'LCR'.includes(s.positionCode));
-    else if (pool === 'D') splits = splits.filter(s => s.positionCode === 'D');
+    // Position filter (client-side)
+    if (pool === 'F') allRows = allRows.filter(r => 'LCR'.includes(r.position));
+    else if (pool === 'D') allRows = allRows.filter(r => r.position === 'D');
+
+    // Team filter (client-side, matched by abbreviation)
     if (teamIds.length) {
-      const abbrs = new Set(allTeams.filter(t => teamIds.includes(t.id)).map(t => t.abbr));
-      splits = splits.filter(s => {
-        const a = (s.teamAbbrevs || '').split(',').map(x => x.trim());
-        return a.some(x => abbrs.has(x));
-      });
+      const selAbbrs = new Set(allTeams.filter(t => teamIds.includes(t.id)).map(t => t.abbr));
+      allRows = allRows.filter(r => selAbbrs.has(r.teamAbbr));
     }
 
-        allRows = splits.map(s => {
-      const abbrs   = (s.teamAbbrevs || '').split(',');
-      const teamAbbr = abbrs[abbrs.length - 1].trim() || '—';
-      return {
-        playerId:         s.playerId,
-        playerName:       s.skaterFullName       || '—',
-        position:         s.positionCode         || '',
-        teamAbbr,
-        jerseyNum:        undefined,
-        gamesPlayed:      s.gamesPlayed          ?? '—',
-        goals:            s.goals                ?? '—',
-        assists:          s.assists              ?? '—',
-        points:           s.points               ?? '—',
-        plusMinus:        s.plusMinus            ?? '—',
-        penaltyMinutes:   s.penaltyMinutes       ?? '—',
-        powerPlayGoals:   s.powerPlayGoals       ?? '—',
-        shorthandedGoals: s.shorthandedGoals     ?? '—',
-        shots:            s.shots                ?? '—',
-        shootingPct:      s.shootingPctg != null
-                            ? parseFloat(s.shootingPctg).toFixed(1)
-                            : '—',
-      };
-    });
-
-    DOM.status.textContent = `Loaded ${allRows.length} players. Fetching jersey numbers…`;
+    sortedCache = [];
+    DOM.status.textContent = `Loaded ${allRows.length} players from ESPN.`;
     renderTable();
-
-    await loadJerseyNumbers();
-    renderTable();
-
-    DOM.status.textContent = `Last updated: ${new Date().toLocaleTimeString()} — ${allRows.length} players`;
+    DOM.status.textContent = `Last updated: ${new Date().toLocaleTimeString()} \u2014 ${allRows.length} players`;
 
   } catch(e) {
-    console.error(e);
+    console.error('[ESPN] Error:', e);
     DOM.tbody.innerHTML = `<tr><td colspan="${COLS.length}"><div class="empty-state">
       <h3>Failed to load stats</h3>
-      <p style="margin-bottom:10px;">${e.message}</p>
-      <p style="font-size:12px;color:#6b7280;">
-        If opening directly as a file, run a local server instead:<br><br>
-        <code>python3 -m http.server 8080</code><br><br>
-        Then visit <strong>http://localhost:8080/nhl-stats.html</strong>
-      </p>
+      <p style="font-size:13px;color:#6b7280;">${e.message}</p>
     </div></td></tr>`;
     DOM.status.className = 'status-text error';
     DOM.status.textContent = `Error: ${e.message}`;
@@ -1191,7 +1109,7 @@ async function loadStats() {
   DOM.loadBtn.innerHTML = `${SPIN_SVG} Load Stats`;
 }
 
-// ── Init ─────────────────────────────────────────────────────────
+// ── Init ─────────────────────────────────────────────────────────────
 initDOM();
 buildSeasonSelect();
 buildHeader();
