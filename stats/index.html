@@ -357,7 +357,7 @@ function showShotsTooltip(el, id) {
 function showPpgTooltip(el, id) {
   const s = playerStatsCache[id] || {}, gm = glGames(id);
   const sP = per(+s.sPTS, +s.sGP, 2), cP = s.cGP != null ? per(+s.cPTS, +s.cGP, 2) : '—';
-  placeTooltip(el, `${frac(sP, cP)}${sepT('|')}<span>${roll(gm, 7)}</span>${sepT('/')}<span>${roll(gm, 15)}</span>${sepT('/')}<span>${roll(gm, 30)}</span>`, -40);
+  placeTooltip(el, `${frac(sP, cP)}${sepT('|')}<span>${roll(gm, 7)}</span>${sepT('/')}<span>${roll(gm, 15)}</span>${sepT('/')}<span>${roll(gm, 30)}</span>`, -80);
 }
 function hideTooltip() { DOM.tooltip.classList.remove('visible'); }
 const TIPS = { shots:'showShotsTooltip', pointsPerGame:'showPpgTooltip' };
