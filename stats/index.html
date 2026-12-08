@@ -416,15 +416,14 @@ function toggleTeamDropdown() {
 document.addEventListener('click', e => {
   if (!document.getElementById('team-ms').contains(e.target)) { DOM.teamPanel.classList.remove('open'); DOM.teamTrigger.classList.remove('open'); }
 });
-async function loadTeams() {
-  try {
-    const d = await apiFetch(`${ESPN_NHL}/teams`);
-    allTeams = (d.sports?.[0]?.leagues?.[0]?.teams || []).map(x => x.team)
-      .map(t => ({ id: fixAbbrev(t.abbreviation), name: t.displayName, logo: t.logos?.[0]?.href || '' }))
-      .sort((a, b) => a.name.localeCompare(b.name));
-    allTeams.forEach(t => logos[t.id] = t.logo);
-    buildTeamListItems(allTeams);
-  } catch (e) { console.warn('Could not load team list:', e.message); }
+const TEAM_LIST = [['ANA','Anaheim Ducks'],['BOS','Boston Bruins'],['BUF','Buffalo Sabres'],['CGY','Calgary Flames'],['CAR','Carolina Hurricanes'],['CHI','Chicago Blackhawks'],['COL','Colorado Avalanche'],['CBJ','Columbus Blue Jackets'],['DAL','Dallas Stars'],['DET','Detroit Red Wings'],['EDM','Edmonton Oilers'],['FLA','Florida Panthers'],['LA','Los Angeles Kings'],['MIN','Minnesota Wild'],['MTL','Montreal Canadiens'],['NSH','Nashville Predators'],['NJ','New Jersey Devils'],['NYI','New York Islanders'],['NYR','New York Rangers'],['OTT','Ottawa Senators'],['PHI','Philadelphia Flyers'],['PIT','Pittsburgh Penguins'],['SJS','San Jose Sharks'],['SEA','Seattle Kraken'],['STL','St. Louis Blues'],['TB','Tampa Bay Lightning'],['TOR','Toronto Maple Leafs'],['UTA','Utah Mammoth'],['VAN','Vancouver Canucks'],['VGK','Vegas Golden Knights'],['WSH','Washington Capitals'],['WPG','Winnipeg Jets']];
+function loadTeams() {   // static list, same abbreviations nhl-lineups.html uses (no /teams call)
+  allTeams = TEAM_LIST.map(([id, name]) => {
+    const f = id === 'UTA' ? 'utah' : espnAbbrev(id).toLowerCase();
+    return { id, name, logo: `https://a.espncdn.com/i/teamlogos/nhl/500/${f}.png` };
+  });
+  allTeams.forEach(t => logos[t.id] = t.logo);
+  buildTeamListItems(allTeams);
 }
 
 // ── Header / sort ───────────────────────────────────────────────
