@@ -360,7 +360,7 @@ function showPpgTooltip(el, id) {
   placeTooltip(el, `${frac(sP, cP)}${sepT('|')}<span>${roll(gm, 7)}</span>${sepT('/')}<span>${roll(gm, 15)}</span>${sepT('/')}<span>${roll(gm, 30)}</span>`);
 }
 function hideTooltip() { DOM.tooltip.classList.remove('visible'); }
-const TIPS = { goals:'showShotsTooltip', pointsPerGame:'showPpgTooltip' };
+const TIPS = { shots:'showShotsTooltip', points:'showPpgTooltip' };
 
 // ── Columns ─────────────────────────────────────────────────────
 const COLS = [
