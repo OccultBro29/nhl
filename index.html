@@ -799,11 +799,18 @@ async function fetchPtsRolling(playerId) {
             if (id && !seen.has(id)) seen.set(id, e);
           }
         }
-        if (seen.size > 0) games = [...seen.values()].sort((a, b) => +(b.eventId||0) - +(a.eventId||0));
+        if (seen.size > 0) games = [...seen.values()];
       }
       if (!games.length) games = toArray(reg?.events);
     }
-    // Note: d.events is game *metadata* (links, opponent), not player stats — don't use it
+
+    // Sort by actual gameDate from d.events metadata (eventId is not guaranteed chronological)
+    const getGameTime = e => {
+      const id = e.eventId || e.id;
+      const dt = d.events?.[id]?.gameDate;
+      return dt ? Date.parse(dt) : 0;
+    };
+    games.sort((a, b) => (getGameTime(b) - getGameTime(a)) || (+(b.eventId || 0) - +(a.eventId || 0)));
 
     // Each event entry may be: an object with .stats/.values array, OR the stats array itself
     const getStats = e => Array.isArray(e) ? e : (e.stats || e.values || e.statistics || []);
